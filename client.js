@@ -52,13 +52,62 @@ window.__ModuleLoader__.load({
       dock: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', padding: '2px 8px', borderRadius: '999px', border: '1px solid var(--border, rgba(127,127,127,0.28))', cursor: 'pointer', opacity: 0.86, whiteSpace: 'nowrap' },
     }
 
+    function fmtResetTime(resetAt, resetInSec) {
+      var ms = null
+      if (typeof resetAt === 'number' && Number.isFinite(resetAt) && resetAt > 0) {
+        ms = resetAt >= 1e12 ? resetAt : resetAt >= 1e9 ? resetAt * 1000 : null
+      } else if (typeof resetAt === 'string' && resetAt.trim()) {
+        var parsed = Date.parse(resetAt.trim())
+        if (Number.isFinite(parsed) && parsed > 0) ms = parsed
+      }
+      var diffSec = typeof resetInSec === 'number' && Number.isFinite(resetInSec)
+        ? Math.max(0, Math.round(resetInSec))
+        : (ms !== null ? Math.max(0, Math.round((ms - Date.now()) / 1000)) : null)
+      if (ms === null && diffSec === null) return ''
+      var rel = ''
+      if (diffSec !== null) {
+        if (diffSec <= 0) rel = '即将重置'
+        else {
+          var days = Math.floor(diffSec / 86400)
+          var hours = Math.floor((diffSec % 86400) / 3600)
+          var mins = Math.floor((diffSec % 3600) / 60)
+          rel = days > 0 ? (days + '天' + hours + '时后') : hours > 0 ? (hours + '时' + mins + '分后') : (Math.max(1, mins) + '分后')
+        }
+      }
+      if (ms === null) return rel
+      var d = new Date(ms)
+      var now = new Date()
+      var sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()
+      var hm = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
+      var clock = sameDay ? hm : (String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0') + ' ' + hm)
+      return rel ? (clock + '（' + rel + '）') : clock
+    }
+
+    function fmtShortCountdown(resetAt, resetInSec) {
+      var diffSec = typeof resetInSec === 'number' && Number.isFinite(resetInSec)
+        ? Math.max(0, Math.round(resetInSec))
+        : (resetAt ? Math.max(0, Math.round((Date.parse(String(resetAt)) - Date.now()) / 1000)) : null)
+      if (diffSec === null || !Number.isFinite(diffSec) || diffSec <= 0) return ''
+      var days = Math.floor(diffSec / 86400)
+      var hours = Math.floor((diffSec % 86400) / 3600)
+      var mins = Math.floor((diffSec % 3600) / 60)
+      if (days > 0) return days + 'd' + hours + 'h'
+      if (hours > 0) return hours + 'h' + mins + 'm'
+      return Math.max(1, mins) + 'm'
+    }
+
     function QuotaBar(props) {
       var pct = Math.max(0, Math.min(100, Number(props.pct || 0)))
       var color = pct <= 15 ? '#f85149' : pct <= 40 ? '#d29922' : '#2ea043'
+      var resetText = fmtResetTime(props.resetAt, props.resetInSec)
+      var limitText = props.limitedUntil ? fmtResetTime(props.limitedUntil, null) : ''
       return h('div', { style: { marginTop: '6px' } },
-        h('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: '12px' } },
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', gap: '8px', fontSize: '12px', flexWrap: 'wrap' } },
           h('span', null, props.label),
-          h('span', null, Math.round(pct) + '% 剩余' + (props.resetAt ? ' · 重置 ' + String(props.resetAt).slice(0, 16) : ''))
+          h('span', null,
+            Math.round(pct) + '% 剩余' +
+            (limitText ? ' · 限制至 ' + limitText : (resetText ? ' · 重置 ' + resetText : ''))
+          )
         ),
         h('div', { style: styles.barWrap },
           h('div', { style: { width: pct + '%', height: '100%', background: color } })
@@ -274,13 +323,13 @@ window.__ModuleLoader__.load({
             )
           : null,
 
-        // 3. Pool Remaining Quota (Anonymized)
+        // 3. Pool Remaining Quota & Reset Times (Strictly Anonymized: no account/node/reset-card details)
         data && data.configured && pool
           ? h('div', { style: styles.card },
               h('div', { style: styles.cardHead },
                 h('div', null,
-                  h('h3', { style: styles.title }, '总库剩余额度'),
-                  h('div', { style: styles.sub }, '脱敏汇总当前所有在线节点的剩余额度与可用余额。')
+                  h('h3', { style: styles.title }, '总库剩余额度与重置时间'),
+                  h('div', { style: styles.sub }, '仅展示当前可用额度与重置/限制解除时间，不展示任何底层账户信息。')
                 )
               ),
               h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
@@ -288,33 +337,43 @@ window.__ModuleLoader__.load({
                 h('div', { style: styles.kpi },
                   h('div', { style: styles.row },
                     h('strong', null, 'Antigravity (Gemini / Claude)'),
-                    pool.antigravity && pool.antigravity.loggedIn
-                      ? h('span', { style: styles.badge }, pool.antigravity.nodesOnline + ' 节点在线')
-                      : h('span', { style: styles.badgeWarn }, '服务端暂未登录')
+                    pool.antigravity && (pool.antigravity.available || pool.antigravity.loggedIn)
+                      ? h('span', { style: styles.badge }, '可用')
+                      : h('span', { style: styles.badgeWarn }, '暂未开放'),
+                    pool.antigravity && pool.antigravity.limitedUntil
+                      ? h('span', { style: styles.badgeWarn }, '限制至 ' + fmtResetTime(pool.antigravity.limitedUntil, null))
+                      : null
                   ),
                   pool.antigravity && Array.isArray(pool.antigravity.groups) && pool.antigravity.groups.length > 0
-                    ? pool.antigravity.groups.map(function (g, i) { return h(QuotaBar, { key: i, label: g.label, pct: g.remainingPct, resetAt: g.resetAt }) })
+                    ? pool.antigravity.groups.map(function (g, i) {
+                        return h(QuotaBar, { key: i, label: g.label, pct: g.remainingPct, resetAt: g.resetAt, resetInSec: g.resetInSec, limitedUntil: g.limitedUntil })
+                      })
                     : null
                 ),
                 // Codex / GPT
                 h('div', { style: styles.kpi },
                   h('div', { style: styles.row },
                     h('strong', null, 'GPT 订阅 (Codex)'),
-                    pool.codex && pool.codex.loggedIn
-                      ? h('span', { style: styles.badge }, pool.codex.nodesOnline + ' 节点在线')
-                      : h('span', { style: styles.badgeWarn }, '服务端暂未登录')
+                    pool.codex && (pool.codex.available || pool.codex.loggedIn)
+                      ? h('span', { style: styles.badge }, '可用')
+                      : h('span', { style: styles.badgeWarn }, '暂未开放'),
+                    pool.codex && pool.codex.limitedUntil
+                      ? h('span', { style: styles.badgeWarn }, '限制至 ' + fmtResetTime(pool.codex.limitedUntil, null))
+                      : null
                   ),
                   pool.codex && Array.isArray(pool.codex.groups) && pool.codex.groups.length > 0
-                    ? pool.codex.groups.map(function (g, i) { return h(QuotaBar, { key: i, label: g.label, pct: g.remainingPct, resetAt: g.resetAt }) })
+                    ? pool.codex.groups.map(function (g, i) {
+                        return h(QuotaBar, { key: i, label: g.label, pct: g.remainingPct, resetAt: g.resetAt, resetInSec: g.resetInSec, limitedUntil: g.limitedUntil })
+                      })
                     : null
                 ),
                 // DeepSeek
                 h('div', { style: styles.kpi },
                   h('div', { style: styles.row },
                     h('strong', null, 'DeepSeek'),
-                    pool.deepseek && pool.deepseek.loggedIn
-                      ? h('span', { style: styles.badge }, pool.deepseek.nodesOnline + ' 节点在线')
-                      : h('span', { style: styles.badgeWarn }, '服务端暂未登录'),
+                    pool.deepseek && (pool.deepseek.available || pool.deepseek.loggedIn)
+                      ? h('span', { style: styles.badge }, '可用')
+                      : h('span', { style: styles.badgeWarn }, '暂未开放'),
                     pool.deepseek && pool.deepseek.balanceAvailable
                       ? h('strong', { style: { marginLeft: 'auto' } }, '总库可用余额：' + (pool.deepseek.currency || 'CNY') + ' ' + Number(pool.deepseek.totalBalance).toFixed(2))
                       : null
@@ -430,15 +489,17 @@ window.__ModuleLoader__.load({
         parts.push('已用 ' + fmtCny(me.total && me.total.costCny) + ' (' + fmtTok(me.total && me.total.totalTokens) + ')')
       }
       var poolParts = []
-      if (pool.antigravity && pool.antigravity.loggedIn && Array.isArray(pool.antigravity.groups) && pool.antigravity.groups.length > 0) {
-        var minAgy = Math.min.apply(null, pool.antigravity.groups.map(function (g) { return g.remainingPct }))
-        poolParts.push('AGY ' + Math.round(minAgy) + '%')
+      if (pool.antigravity && (pool.antigravity.available || pool.antigravity.loggedIn) && Array.isArray(pool.antigravity.groups) && pool.antigravity.groups.length > 0) {
+        var minAgyGroup = pool.antigravity.groups.reduce(function (a, b) { return b.remainingPct < a.remainingPct ? b : a }, pool.antigravity.groups[0])
+        var agyCd = minAgyGroup.remainingPct < 100 ? fmtShortCountdown(minAgyGroup.resetAt, minAgyGroup.resetInSec) : ''
+        poolParts.push('AGY ' + Math.round(minAgyGroup.remainingPct) + '%' + (agyCd ? '(' + agyCd + ')' : ''))
       }
-      if (pool.codex && pool.codex.loggedIn && Array.isArray(pool.codex.groups) && pool.codex.groups.length > 0) {
-        var minGpt = Math.min.apply(null, pool.codex.groups.map(function (g) { return g.remainingPct }))
-        poolParts.push('GPT ' + Math.round(minGpt) + '%')
+      if (pool.codex && (pool.codex.available || pool.codex.loggedIn) && Array.isArray(pool.codex.groups) && pool.codex.groups.length > 0) {
+        var minGptGroup = pool.codex.groups.reduce(function (a, b) { return b.remainingPct < a.remainingPct ? b : a }, pool.codex.groups[0])
+        var gptCd = minGptGroup.remainingPct < 100 ? fmtShortCountdown(minGptGroup.resetAt, minGptGroup.resetInSec) : ''
+        poolParts.push('GPT ' + Math.round(minGptGroup.remainingPct) + '%' + (gptCd ? '(' + gptCd + ')' : ''))
       }
-      if (pool.deepseek && pool.deepseek.loggedIn && pool.deepseek.balanceAvailable) {
+      if (pool.deepseek && (pool.deepseek.available || pool.deepseek.loggedIn) && pool.deepseek.balanceAvailable) {
         poolParts.push('DS ¥' + Number(pool.deepseek.totalBalance).toFixed(1))
       }
       if (poolParts.length > 0) parts.push('总库 ' + poolParts.join(' · '))
@@ -446,7 +507,7 @@ window.__ModuleLoader__.load({
 
       return h('span', {
         style: styles.dock,
-        title: '远程模型个人累计用量与总库剩余额度（点击刷新，详情见 设置 → 远程模型）',
+        title: '个人累计用量与总库剩余额度/重置倒计时（点击刷新，详情见 设置 → 远程模型）',
         onClick: function () { refresh(true) },
       }, parts.join(' ｜ '))
     }

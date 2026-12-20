@@ -153,9 +153,9 @@ try {
   })
   const sJson = await sResp.json().catch(() => null)
   if (sResp.ok && sJson?.ok) {
-    const providers = (sJson.providers || []).map((p) => `${p.name}(${p.nodesOnline ?? 1}节点)`).join(', ')
+    const providers = (sJson.providers || []).map((p) => p.name).join(', ')
     const models = (sJson.catalog || []).map((m) => `${m.providerFamily}/${m.id}`)
-    console.log(`连通性校验通过：服务端提供 ${models.length} 个模型${providers ? ` [${providers}]` : '（待管理员在服务端登录账号后自动出现）'}`)
+    console.log(`连通性校验通过：服务端提供 ${models.length} 个模型${providers ? ` [${providers}]` : '（待管理员在服务端启用模型通道后自动出现）'}`)
     if (models.length > 0) console.log(`可用模型清单: ${models.join(', ')}`)
     if (sJson.pool?.deepseek?.balanceAvailable) {
       console.log(`总库 DeepSeek 余额: ${sJson.pool.deepseek.currency || 'CNY'} ${Number(sJson.pool.deepseek.totalBalance).toFixed(2)}`)
