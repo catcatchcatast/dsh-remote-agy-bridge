@@ -1,0 +1,5 @@
+# Auto-activates dsh-remote-agy-bridge when installed via `dsh plugin add`
+- insert:
+    - id: llm-remote-agy
+      name: dsh-remote-agy-bridge
+      inject: [llm]

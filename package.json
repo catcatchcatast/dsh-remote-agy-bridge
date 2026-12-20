@@ -1,0 +1,53 @@
+{
+  "name": "dsh-remote-agy-bridge",
+  "version": "0.5.0",
+  "description": "Lightweight multi-provider remote model bridge (Antigravity + GPT/Codex + DeepSeek) for DSH with server URL + limited-use invite code self-enrollment.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/catcatchcatast/dsh-remote-agy-bridge.git"
+  },
+  "homepage": "https://github.com/catcatchcatast/dsh-remote-agy-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/catcatchcatast/dsh-remote-agy-bridge/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "llm",
+    "remote-bridge",
+    "antigravity",
+    "codex",
+    "deepseek"
+  ],
+  "type": "module",
+  "main": "index.mjs",
+  "bin": {
+    "dsh-remote-agy-enroll": "./enroll.mjs"
+  },
+  "exports": {
+    ".": "./index.mjs",
+    "./enroll": "./enroll.mjs",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.mjs",
+    "enroll.mjs",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": ">=3.18.0 || >=3.18.0-0 || ^4.0.0 || ^4.0.0-0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
