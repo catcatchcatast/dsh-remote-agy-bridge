@@ -9,11 +9,12 @@
 ## 核心特性
 
 - **零服务器信息内置**：不预置任何默认网关地址，必须由管理员私下向使用者提供「服务器地址 + 限次邀请码」。
-- **多通道自动发现**：服务端任意节点登录哪些模型通道，DSH 模型列表中就自动挂载对应远程提供方：
-  - `remote-agy`（Remote Antigravity — Gemini / Claude）
-  - `remote-gpt`（Remote GPT (Codex)）
-  - `remote-deepseek`（Remote DeepSeek）
-- **限次邀请码自助换领**：首次连接使用「服务器地址 + 限次邀请码」自动向网关换取本机专属长期令牌，并以 `0600` 权限落盘至 `~/.dsh/remote-agy.json`，同时自动清除明文邀请码。
+- **内置 DSH 网页端设置页（「设置 → 远程模型」）与聊天底栏状态条**：
+  - **一键接入**：直接在 DSH 设置页填写服务器地址 + 限次邀请码，自动换领本机专属令牌落盘。
+  - **个人用量实时可见**：展示当前授权设备的**今日 / 本月 / 累计** Token 消耗与官方 API 折算费用（CNY & USD）及按模型明细。
+  - **总库剩余额度透明可见**：脱敏展示服务端总库各通道（Antigravity / GPT 订阅 / DeepSeek）在线节点数、窗口剩余百分比与可用余额，不暴露任何账号邮箱或他人数据。
+  - **客户端按需筛选模型**：服务器全量提供全部已登录通道的模型，客户端可在设置页勾选只把需要的模型放进自己 DSH 的模型选择器（保存后实时生效，告别模型列表杂乱）。
+- **限次邀请码自助换领**：首次连接自动向网关换取本机专属长期令牌，以 `0600` 权限保存至 `~/.dsh/remote-agy.json`，同时自动清除明文邀请码。
 - **跨平台本地工具执行**：所有文件读写、终端命令与本地 MCP 仍在用户本机执行，远端仅负责模型推理；本地图片自动内联传输。
 - **零外部运行时依赖**：纯 Node.js ESM 实现，可直接从 GitHub 一键安装。
 
@@ -27,7 +28,7 @@
 dsh plugin --profile web add github:catcatchcatast/dsh-remote-agy-bridge
 ```
 
-> 如果你的网络环境需要通过完整 HTTPS 地址安装，也可使用：
+> 如果网络环境需要完整 HTTPS 地址，也可使用：
 > ```bash
 > dsh plugin --profile web add https://github.com/catcatchcatast/dsh-remote-agy-bridge.git
 > ```
@@ -40,62 +41,64 @@ dsh plugin --profile web add github:catcatchcatast/dsh-remote-agy-bridge
 1. **服务器地址（`gatewayUrl`）**：例如 `https://your-gateway.example.com`
 2. **限次邀请码（`inviteCode`）**：例如 `AGY-XXXX-XXXX-XXXX`
 
-### 方式一：交互式命令行接入（推荐，一次完成换领与连通性测试）
+### 方式一：在 DSH 网页设置页中直接操作（推荐）
 
-安装插件后，直接运行自带的接入工具：
+启动或重启 DSH 后，打开 **设置（Settings） → 远程模型**：
+1. 输入 **服务器地址** 与 **限次邀请码**（可选填设备备注名），点击 **「连接并自动换领令牌」**；
+2. 接入成功后即可在同一页面实时查看：
+   - **我的用量统计**（今日 / 本月 / 累计 Token 与 API 折算费用）
+   - **总库剩余额度**（Antigravity / GPT 订阅窗口进度条与 DeepSeek 总库余额）
+   - **本机可用模型筛选**（按需勾选放进本机 DSH 的模型，点击保存立即生效）
+3. 聊天输入框底栏也会自动显示精简状态条（`已用 ¥x.xx (xxK) ｜ 总库 ...`），点击即可刷新。
+
+### 方式二：交互式命令行接入
 
 ```bash
 # 交互式输入服务器地址与邀请码
 npx --prefix ~/.dsh/profiles/web dsh-remote-agy-enroll
 ```
 
-或者通过参数一行完成：
+或者一行命令完成（支持 `--models` 直接预设本机启用的模型白名单）：
 
 ```bash
 node ~/.dsh/profiles/web/node_modules/dsh-remote-agy-bridge/enroll.mjs \
   --server "https://your-gateway.example.com" \
-  --code "AGY-XXXX-XXXX-XXXX"
+  --code "AGY-XXXX-XXXX-XXXX" \
+  --models "deepseek/deepseek-flash,antigravity/gemini-4-argon"
 ```
 
-成功后会自动将服务器地址与专属令牌写入 `~/.dsh/remote-agy.json`（权限 `0600`），并立即校验模型列表连通性。随后启动或重启 DSH 即可使用。
-
-### 方式二：在 DSH 网页设置中直接填写
-
-启动 DSH 后，打开 **Settings（设置） → 插件配置 → `llm-remote-agy`**：
-- **gatewayUrl**：填写管理员提供的服务器地址（例如 `https://your-gateway.example.com`）
-- **inviteCode**：填写管理员提供的限次邀请码（输入框自动按敏感字段脱敏保护）
-- **deviceName**：可选，本机备注名（默认系统主机名）
-
-保存后插件会自动向服务器换领专属长期令牌并持久化到 `~/.dsh/remote-agy.json`。
-
-### 方式三：手动创建 `~/.dsh/remote-agy.json`
+### 方式三：手动编辑 `~/.dsh/remote-agy.json`
 
 在用户目录 `~/.dsh/remote-agy.json`（Windows 为 `%USERPROFILE%\.dsh\remote-agy.json`）写入：
 
 ```json
 {
   "gatewayUrl": "https://your-gateway.example.com",
-  "inviteCode": "AGY-XXXX-XXXX-XXXX"
+  "inviteCode": "AGY-XXXX-XXXX-XXXX",
+  "enabledModels": [
+    "deepseek/deepseek-flash",
+    "antigravity/*"
+  ]
 }
 ```
 
-启动或重启 DSH 后，插件会自动将 `inviteCode` 换领为本机专属 `token` 并回写该文件。
+- `enabledModels` 说明：
+  - **不写或设为 `null`**：默认全部放行（跟随服务端全量模型）；
+  - **填写字符串数组**：严格按白名单放行，支持 `通道/模型ID`（如 `deepseek/deepseek-flash`）、纯模型 ID（如 `gpt-5.4`）以及整通道通配（如 `antigravity/*`）；
+  - **设为空数组 `[]`**：暂时隐藏全部远程模型。
 
 ---
 
 ## 环境变量覆盖（可选）
-
-除配置文件与 DSH 设置外，也支持通过环境变量指定：
 
 | 环境变量 | 说明 |
 | --- | --- |
 | `DSH_REMOTE_AGY_URL` | 远程模型网关服务器地址（`https://...`） |
 | `DSH_REMOTE_AGY_INVITE_CODE` | 首次接入用的限次邀请码 |
 | `DSH_REMOTE_AGY_TOKEN` | 已签发的设备专属 Bearer 令牌（若已配置则跳过邀请码换领） |
+| `DSH_REMOTE_AGY_MODELS` | 逗号分隔的模型白名单（如 `deepseek/deepseek-flash,codex/*`） |
 | `DSH_REMOTE_AGY_DEVICE_NAME` | 设备备注名（默认使用系统主机名） |
 | `DSH_REMOTE_AGY_CONFIG` | 自定义配置文件路径（默认 `~/.dsh/remote-agy.json`） |
-
-> 切换至另一台网关服务器时，只要更改了 `gatewayUrl`，插件不会将旧服务器的令牌发往新服务器，而是使用新服务器的邀请码/令牌重新完成接入。
 
 ---
 
@@ -104,23 +107,17 @@ node ~/.dsh/profiles/web/node_modules/dsh-remote-agy-bridge/enroll.mjs \
 本插件与兼容以下 HTTP 接口的远程网关配合工作：
 
 - `POST /api/v1/enroll`：提交 `{ inviteCode, deviceName, hostname, platform }`，返回 `{ ok: true, clientId, token }`
+- `GET /api/v1/status`（`Authorization: Bearer <token>`）：返回当前设备个人用量 (`me`)、脱敏总库剩余额度 (`pool`) 与服务器全量模型目录 (`catalog`)
 - `GET /api/v1/llm/models`（`Authorization: Bearer <token>`）：返回当前已登录通道的模型目录及 `providerFamily`（`antigravity` / `codex` / `deepseek`）
 - `POST /api/v1/llm/stream`（`Authorization: Bearer <token>`）：接收 `{ provider, model, clientSessionId, messages, ... }` 并以 NDJSON（`chunk` / `ping` / `error` / `done`）流式返回响应
 
 ---
 
-## 常见问题
+## 升级插件
 
-1. **安装后在 DSH 里没看到远程模型？**
-   - 确认已填写**服务器地址**与**邀请码**，且本机网络（如内网/VPN/Tailscale）可直连该服务器地址。
-   - 若本机开启了代理软件的 Fake-IP 模式，请将私有网关域名（如内网后缀）加入直连/Fake-IP 过滤列表。
-   - 确认服务端至少有一个节点已登录对应模型通道（Antigravity / GPT 订阅 / DeepSeek）。
-2. **提示 `INVITE_EXHAUSTED` 或 `INVALID_INVITE_CODE`？**
-   - 邀请码已达到使用次数上限或已作废，请联系管理员重新生成限次邀请码。
-3. **如何升级插件？**
-   ```bash
-   dsh plugin --profile web add github:catcatchcatast/dsh-remote-agy-bridge
-   ```
+```bash
+dsh plugin --profile web add github:catcatchcatast/dsh-remote-agy-bridge
+```
 
 ## License
 

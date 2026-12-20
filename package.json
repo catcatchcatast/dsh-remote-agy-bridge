@@ -1,7 +1,7 @@
 {
   "name": "dsh-remote-agy-bridge",
-  "version": "0.5.0",
-  "description": "Lightweight multi-provider remote model bridge (Antigravity + GPT/Codex + DeepSeek) for DSH with server URL + limited-use invite code self-enrollment.",
+  "version": "0.6.0",
+  "description": "Lightweight multi-provider remote model bridge (Antigravity + GPT/Codex + DeepSeek) for DSH with server URL + invite code enrollment, personal usage & pool quota UI, and client-side model filtering.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -27,11 +27,13 @@
   },
   "exports": {
     ".": "./index.mjs",
+    "./client": "./client.js",
     "./enroll": "./enroll.mjs",
     "./package.json": "./package.json"
   },
   "files": [
     "index.mjs",
+    "client.js",
     "enroll.mjs",
     "cordis.patch.yml",
     "README.md",
@@ -48,6 +50,12 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-renderer"
+      ]
     }
   }
 }

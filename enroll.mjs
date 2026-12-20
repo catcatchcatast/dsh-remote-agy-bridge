@@ -6,7 +6,7 @@ import readline from 'node:readline/promises'
 import { stdin as input, stdout as output } from 'node:process'
 
 function parseArgs(argv) {
-  const out = { server: '', code: '', name: '', config: '', help: false }
+  const out = { server: '', code: '', name: '', models: '', config: '', help: false }
   const positional = []
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i]
@@ -14,6 +14,7 @@ function parseArgs(argv) {
     else if ((a === '--server' || a === '-s') && argv[i + 1]) out.server = argv[++i]
     else if ((a === '--code' || a === '-c') && argv[i + 1]) out.code = argv[++i]
     else if ((a === '--name' || a === '-n') && argv[i + 1]) out.name = argv[++i]
+    else if ((a === '--models' || a === '-m') && argv[i + 1]) out.models = argv[++i]
     else if (a === '--config' && argv[i + 1]) out.config = argv[++i]
     else if (!a.startsWith('-')) positional.push(a)
   }
@@ -42,8 +43,11 @@ if (args.help) {
 
 用法：
   dsh-remote-agy-enroll                          # 交互式输入服务器地址与邀请码
-  dsh-remote-agy-enroll --server <URL> --code <邀请码> [--name <设备名>]
+  dsh-remote-agy-enroll --server <URL> --code <邀请码> [--name <设备名>] [--models <白名单>]
   node enroll.mjs <服务器URL> <邀请码> [设备名]
+
+参数：
+  --models <列表>        可选，逗号分隔的模型白名单（如 deepseek/deepseek-flash,antigravity/gemini-4-argon），留空则全部放行
 
 环境变量：
   DSH_HOME               DSH 配置目录（默认 ~/.dsh）
@@ -54,6 +58,7 @@ if (args.help) {
 let rawServer = args.server || process.env.DSH_REMOTE_AGY_URL || ''
 let rawCode = args.code || process.env.DSH_REMOTE_AGY_INVITE_CODE || ''
 let rawName = args.name || process.env.DSH_REMOTE_AGY_DEVICE_NAME || ''
+let rawModels = args.models || process.env.DSH_REMOTE_AGY_MODELS || ''
 
 if (!rawServer || !rawCode) {
   if (!input.isTTY) {
@@ -115,8 +120,16 @@ fs.mkdirSync(path.dirname(configFile), { recursive: true })
 const payload = {
   gatewayUrl,
   clientId: json.clientId,
+  deviceName,
   token: json.token,
 }
+if (rawModels && rawModels.trim()) {
+  payload.enabledModels = rawModels
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
 const tmp = `${configFile}.tmp.${process.pid}.${Date.now()}`
 fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
 fs.renameSync(tmp, configFile)
@@ -129,16 +142,24 @@ try {
 console.log(`接入成功！设备 ID: ${json.clientId}`)
 console.log(`服务器地址: ${gatewayUrl}`)
 console.log(`专属令牌已安全保存至: ${configFile} (mode 0600)`)
+if (payload.enabledModels) {
+  console.log(`已启用模型白名单: ${payload.enabledModels.join(', ')}`)
+}
 
-// Quick connectivity & available providers check
+// Quick connectivity & available models/pool check
 try {
-  const mResp = await fetch(`${gatewayUrl}/api/v1/llm/models`, {
+  const sResp = await fetch(`${gatewayUrl}/api/v1/status`, {
     headers: { authorization: `Bearer ${json.token}` },
   })
-  const mJson = await mResp.json().catch(() => null)
-  if (mResp.ok && mJson?.ok) {
-    const providers = (mJson.providers || []).map((p) => `${p.name}(${p.nodesOnline ?? 1}节点)`).join(', ')
-    console.log(`连通性校验通过：当前可用模型 ${(mJson.models || []).length} 个${providers ? ` [${providers}]` : '（待管理员在服务端登录账号后自动出现）'}`)
+  const sJson = await sResp.json().catch(() => null)
+  if (sResp.ok && sJson?.ok) {
+    const providers = (sJson.providers || []).map((p) => `${p.name}(${p.nodesOnline ?? 1}节点)`).join(', ')
+    const models = (sJson.catalog || []).map((m) => `${m.providerFamily}/${m.id}`)
+    console.log(`连通性校验通过：服务端提供 ${models.length} 个模型${providers ? ` [${providers}]` : '（待管理员在服务端登录账号后自动出现）'}`)
+    if (models.length > 0) console.log(`可用模型清单: ${models.join(', ')}`)
+    if (sJson.pool?.deepseek?.balanceAvailable) {
+      console.log(`总库 DeepSeek 余额: ${sJson.pool.deepseek.currency || 'CNY'} ${Number(sJson.pool.deepseek.totalBalance).toFixed(2)}`)
+    }
   }
 } catch {
   // best-effort check

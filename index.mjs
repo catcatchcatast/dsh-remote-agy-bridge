@@ -6,8 +6,7 @@ import path from 'node:path'
 export const name = 'dsh-remote-agy-bridge'
 export const inject = ['llm']
 
-// Optional DSH native Settings schema: lets users enter Server URL + Invite Code directly in DSH Settings UI.
-// Loaded dynamically so standalone / non-DSH environments need zero extra dependencies.
+// Optional DSH native Settings schema: lets users configure Server URL, Invite Code, and Model Whitelist directly in DSH Settings.
 export let Config
 try {
   const mod = await import('@deepseek-ai/schemastery')
@@ -23,6 +22,7 @@ try {
       gatewayUrl: strField('远程模型网关服务器地址（必填，例如 https://your-gateway.example.com）'),
       inviteCode: strField('限次邀请码（首次接入必填，自动向服务器换领专属令牌并持久化）', true),
       deviceName: strField('本机设备名称（可选，默认使用系统主机名）'),
+      enabledModels: strField('可选模型白名单（逗号分隔，如 deepseek/deepseek-flash,antigravity/gemini-4-argon；留空表示跟随服务端全量放行）'),
       token: strField('设备专属令牌（可选；使用邀请码换领后自动保存至 ~/.dsh/remote-agy.json，无需手填）', true),
     })
   }
@@ -31,6 +31,7 @@ try {
 }
 
 const MODEL_REFRESH_MS = 60_000
+const RPC_PREFIX = 'remote-agy-bridge.'
 
 const FAMILY_META = {
   antigravity: { defaultLocalId: 'remote-agy', defaultLabel: 'Remote Antigravity' },
@@ -48,6 +49,62 @@ function normalizeGatewayUrl(raw) {
   } catch {
     return ''
   }
+}
+
+function maskToken(tok) {
+  const s = String(tok || '')
+  if (!s) return ''
+  if (s.length <= 12) return '***'
+  return `${s.slice(0, 6)}...${s.slice(-6)}`
+}
+
+/**
+ * Parse enabledModels whitelist:
+ * - null / undefined / empty string => null (allow ALL models from server)
+ * - explicit array (including empty []) => string[] (strict allowlist; [] hides all remote models)
+ * - comma-separated string => string[]
+ */
+function parseEnabledModels(raw) {
+  if (raw === null || raw === undefined) return null
+  if (Array.isArray(raw)) {
+    const out = []
+    const seen = new Set()
+    for (const item of raw) {
+      const s = String(item || '').trim()
+      if (!s || seen.has(s)) continue
+      seen.add(s)
+      out.push(s)
+    }
+    return out
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return null
+    if (trimmed === '*' || trimmed.toLowerCase() === 'all') return null
+    if (trimmed.toLowerCase() === 'none') return []
+    return trimmed
+      .split(/[,\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+  }
+  return null
+}
+
+function isModelAllowed(family, modelId, enabledModels) {
+  if (enabledModels === null || enabledModels === undefined) return true
+  if (enabledModels.length === 0) return false
+  const f = String(family || '').trim().toLowerCase()
+  const m = String(modelId || '').trim().toLowerCase()
+  const full = `${f}/${m}`
+  for (const ruleRaw of enabledModels) {
+    const rule = String(ruleRaw || '').trim().toLowerCase()
+    if (!rule) continue
+    if (rule === '*' || rule === 'all') return true
+    if (rule === full || rule === m) return true
+    if (rule === `${f}/*` || rule === `${f}:*`) return true
+    if (rule.endsWith('*') && (full.startsWith(rule.slice(0, -1)) || m.startsWith(rule.slice(0, -1)))) return true
+  }
+  return false
 }
 
 function readJsonFileSafe(filePath) {
@@ -93,6 +150,7 @@ function resolveBridgeConfig(config = {}) {
     config.inviteCode || process.env.DSH_REMOTE_AGY_INVITE_CODE || (sameServerAsFile || !explicitUrl ? fileCfg.inviteCode : '') || '',
   ).trim()
 
+  const clientId = sameServerAsFile ? String(fileCfg.clientId || '').trim() : ''
   const deviceName = String(
     config.deviceName || fileCfg.deviceName || process.env.DSH_REMOTE_AGY_DEVICE_NAME || os.hostname(),
   ).trim()
@@ -103,10 +161,55 @@ function resolveBridgeConfig(config = {}) {
     config.providerName || fileCfg.providerName || process.env.DSH_REMOTE_AGY_PROVIDER_NAME || 'Remote Antigravity',
   ).trim()
 
-  return { gatewayUrl, token, inviteCode, deviceName, providerId, providerName, configFile, fileCfg }
+  // Model whitelist precedence: fileCfg.enabledModels (set via Web UI / remote-agy.json) -> config.enabledModels -> env
+  let enabledModels = null
+  if (Object.prototype.hasOwnProperty.call(fileCfg, 'enabledModels')) {
+    enabledModels = parseEnabledModels(fileCfg.enabledModels)
+  } else if (config.enabledModels !== undefined && config.enabledModels !== '') {
+    enabledModels = parseEnabledModels(config.enabledModels)
+  } else if (process.env.DSH_REMOTE_AGY_MODELS !== undefined && process.env.DSH_REMOTE_AGY_MODELS !== '') {
+    enabledModels = parseEnabledModels(process.env.DSH_REMOTE_AGY_MODELS)
+  }
+
+  return { gatewayUrl, token, inviteCode, clientId, deviceName, providerId, providerName, enabledModels, configFile, fileCfg }
 }
 
 let enrollInFlight = null
+
+async function performEnrollment({ gatewayUrl, inviteCode, deviceName, configFile, existingFileCfg = {} }) {
+  const normUrl = normalizeGatewayUrl(gatewayUrl)
+  if (!normUrl) throw new Error('服务器地址格式无效，请填写以 https:// 或 http:// 开头的完整 URL')
+  const code = String(inviteCode || '').trim()
+  if (!code) throw new Error('请填写限次邀请码')
+
+  const resp = await fetch(`${normUrl}/api/v1/enroll`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      inviteCode: code,
+      deviceName: deviceName || os.hostname(),
+      hostname: os.hostname(),
+      platform: process.platform,
+    }),
+  })
+  const json = await resp.json().catch(() => null)
+  if (!resp.ok || !json?.ok || !json.token) {
+    const msg = json?.error?.message || `Enroll HTTP ${resp.status}`
+    throw new Error(`邀请码换领失败：${msg}`)
+  }
+
+  const nextFileCfg = {
+    ...existingFileCfg,
+    gatewayUrl: normUrl,
+    clientId: json.clientId,
+    deviceName: deviceName || os.hostname(),
+    token: json.token,
+  }
+  delete nextFileCfg.inviteCode
+  atomicWriteJson(configFile, nextFileCfg)
+  console.log(`[dsh-remote-agy-bridge] enrolled as ${json.clientId} on ${normUrl}; saved dedicated token to ${configFile}`)
+  return nextFileCfg
+}
 
 async function ensureEnrolledToken(config = {}) {
   const cfg = resolveBridgeConfig(config)
@@ -116,33 +219,17 @@ async function ensureEnrolledToken(config = {}) {
 
   if (enrollInFlight) return enrollInFlight
   enrollInFlight = (async () => {
-    const resp = await fetch(`${cfg.gatewayUrl}/api/v1/enroll`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        inviteCode: cfg.inviteCode,
-        deviceName: cfg.deviceName || os.hostname(),
-        hostname: os.hostname(),
-        platform: process.platform,
-      }),
-    })
-    const json = await resp.json().catch(() => null)
-    if (!resp.ok || !json?.ok || !json.token) {
-      const msg = json?.error?.message || `Enroll HTTP ${resp.status}`
-      throw new Error(`Invite enrollment failed: ${msg}`)
-    }
-    const nextFileCfg = {
-      ...cfg.fileCfg,
+    const nextFileCfg = await performEnrollment({
       gatewayUrl: cfg.gatewayUrl,
-      clientId: json.clientId,
-      token: json.token,
-    }
-    delete nextFileCfg.inviteCode
-    atomicWriteJson(cfg.configFile, nextFileCfg)
-    console.log(`[dsh-remote-agy-bridge] enrolled as ${json.clientId} on ${cfg.gatewayUrl}; saved dedicated token to ${cfg.configFile}`)
+      inviteCode: cfg.inviteCode,
+      deviceName: cfg.deviceName,
+      configFile: cfg.configFile,
+      existingFileCfg: cfg.fileCfg,
+    })
     return {
       ...cfg,
-      token: json.token,
+      clientId: nextFileCfg.clientId,
+      token: nextFileCfg.token,
       inviteCode: '',
       fileCfg: nextFileCfg,
     }
@@ -287,13 +374,28 @@ function prependGuidance(messages, system, guidance) {
   return { messages: cloned, system }
 }
 
+function readRpcEnvelope(body) {
+  if (!body || typeof body !== 'object') return null
+  if (body.type !== 'client-request' || typeof body.rpcId !== 'string' || typeof body.method !== 'string') return null
+  return { rpcId: body.rpcId, method: body.method, payload: body.payload ?? {} }
+}
+
+function rpcResponse(rpcId, result) {
+  return Response.json({ type: 'server-response', rpcId, result })
+}
+
 export function apply(ctx, config = {}) {
   const guidance = buildCrossPlatformGuidance()
-  let modelsByLocalProvider = new Map()
+  let fullServerCatalog = [] // unfiltered server catalog
+  let modelsByLocalProvider = new Map() // filtered models exposed to local DSH
   let resolvedByKey = new Map()
   let localToFamily = new Map()
   let localProviderNames = new Map()
   let warnedUnconfigured = false
+  let triggerSync = async () => {}
+
+  // Short cache for gateway /api/v1/status so dock badge + settings stay responsive
+  let statusCache = { fetchedAt: 0, gatewayUrl: '', token: '', data: null }
 
   function localProviderSpecForFamily(family, cfg) {
     if (family === 'antigravity') {
@@ -306,39 +408,16 @@ export function apply(ctx, config = {}) {
     return { localId: meta.defaultLocalId, label: meta.defaultLabel }
   }
 
-  async function refreshCatalog() {
-    const cfg = await ensureEnrolledToken(config)
-    if (!cfg.gatewayUrl || !cfg.token) {
-      if (!warnedUnconfigured) {
-        warnedUnconfigured = true
-        console.log(
-          `[dsh-remote-agy-bridge] waiting for server URL (gatewayUrl) and inviteCode (or token) in DSH Settings or ${cfg.configFile}`,
-        )
-      }
-      return { changed: false, providerIds: [] }
-    }
-    warnedUnconfigured = false
-
-    const resp = await fetch(`${cfg.gatewayUrl}/api/v1/llm/models`, {
-      method: 'GET',
-      headers: { authorization: `Bearer ${cfg.token}` },
-    })
-    if (!resp.ok) {
-      throw new Error(`Remote gateway HTTP ${resp.status}`)
-    }
-    const json = await resp.json()
-    if (!json?.ok || !Array.isArray(json.models)) {
-      throw new Error(json?.error?.message || 'Invalid models payload')
-    }
-
+  function rebuildFilteredCatalog(cfg) {
     const nextByLocal = new Map()
     const nextResolved = new Map()
     const nextLocalToFamily = new Map()
     const nextNames = new Map()
 
-    for (const m of json.models) {
+    for (const m of fullServerCatalog) {
       if (!m || typeof m.id !== 'string') continue
       const family = String(m.providerFamily || m.provider || 'antigravity').trim().toLowerCase()
+      if (!isModelAllowed(family, m.id, cfg.enabledModels)) continue
       const spec = localProviderSpecForFamily(family, cfg)
       nextLocalToFamily.set(spec.localId, family)
       nextNames.set(spec.localId, spec.label)
@@ -370,10 +449,130 @@ export function apply(ctx, config = {}) {
     localToFamily = nextLocalToFamily
     localProviderNames = nextNames
     const providerIds = [...nextByLocal.keys()]
-    return {
-      changed: prevSig !== nextSig,
-      providerIds,
+    return { changed: prevSig !== nextSig, providerIds }
+  }
+
+  async function refreshCatalog() {
+    const cfg = await ensureEnrolledToken(config)
+    if (!cfg.gatewayUrl || !cfg.token) {
+      fullServerCatalog = []
+      modelsByLocalProvider = new Map()
+      resolvedByKey = new Map()
+      if (!warnedUnconfigured) {
+        warnedUnconfigured = true
+        console.log(
+          `[dsh-remote-agy-bridge] waiting for server URL (gatewayUrl) and inviteCode (or token) in DSH Settings or ${cfg.configFile}`,
+        )
+      }
+      return { changed: false, providerIds: [] }
     }
+    warnedUnconfigured = false
+
+    const resp = await fetch(`${cfg.gatewayUrl}/api/v1/llm/models`, {
+      method: 'GET',
+      headers: { authorization: `Bearer ${cfg.token}` },
+    })
+    if (!resp.ok) {
+      throw new Error(`Remote gateway HTTP ${resp.status}`)
+    }
+    const json = await resp.json()
+    if (!json?.ok || !Array.isArray(json.models)) {
+      throw new Error(json?.error?.message || 'Invalid models payload')
+    }
+
+    fullServerCatalog = json.models
+    return rebuildFilteredCatalog(cfg)
+  }
+
+  async function fetchGatewayStatus(force = false) {
+    const cfg = await ensureEnrolledToken(config)
+    if (!cfg.gatewayUrl || !cfg.token) {
+      return {
+        configured: false,
+        gatewayUrl: cfg.gatewayUrl || '',
+        clientId: cfg.clientId || '',
+        deviceName: cfg.deviceName || os.hostname(),
+        tokenMasked: '',
+        configFile: cfg.configFile,
+        enabledModels: cfg.enabledModels,
+        catalog: [],
+        me: null,
+        pool: null,
+        fetchedAt: new Date().toISOString(),
+        error: null,
+      }
+    }
+
+    const now = Date.now()
+    if (
+      !force &&
+      statusCache.data &&
+      statusCache.gatewayUrl === cfg.gatewayUrl &&
+      statusCache.token === cfg.token &&
+      now - statusCache.fetchedAt < 10_000
+    ) {
+      const cached = statusCache.data
+      return {
+        ...cached,
+        enabledModels: cfg.enabledModels,
+        catalog: (cached.catalog || []).map((m) => ({
+          ...m,
+          key: `${m.providerFamily}/${m.id}`,
+          enabled: isModelAllowed(m.providerFamily, m.id, cfg.enabledModels),
+        })),
+      }
+    }
+
+    let remoteData = null
+    let remoteError = null
+    try {
+      const resp = await fetch(`${cfg.gatewayUrl}/api/v1/status`, {
+        method: 'GET',
+        headers: { authorization: `Bearer ${cfg.token}` },
+        signal: AbortSignal.timeout(12_000),
+      })
+      const json = await resp.json().catch(() => null)
+      if (!resp.ok || !json?.ok) {
+        remoteError = json?.error?.message || `Gateway HTTP ${resp.status}`
+      } else {
+        remoteData = json
+      }
+    } catch (err) {
+      remoteError = err?.message || String(err)
+    }
+
+    const rawCatalog = Array.isArray(remoteData?.catalog)
+      ? remoteData.catalog
+      : fullServerCatalog.map((m) => ({
+          providerFamily: m.providerFamily || m.provider || 'antigravity',
+          providerName: m.providerName || m.providerFamily || m.provider,
+          id: m.id,
+          name: m.name || m.id,
+          ...(m.description ? { description: m.description } : {}),
+        }))
+
+    const result = {
+      configured: true,
+      gatewayUrl: cfg.gatewayUrl,
+      clientId: remoteData?.client?.id || cfg.clientId || '',
+      deviceName: remoteData?.client?.name || cfg.deviceName || os.hostname(),
+      tokenMasked: maskToken(cfg.token),
+      configFile: cfg.configFile,
+      enabledModels: cfg.enabledModels,
+      catalog: rawCatalog.map((m) => ({
+        ...m,
+        key: `${m.providerFamily}/${m.id}`,
+        enabled: isModelAllowed(m.providerFamily, m.id, cfg.enabledModels),
+      })),
+      me: remoteData?.me || null,
+      pool: remoteData?.pool || null,
+      fetchedAt: new Date().toISOString(),
+      error: remoteError,
+    }
+    if (!remoteError) {
+      statusCache = { fetchedAt: now, gatewayUrl: cfg.gatewayUrl, token: cfg.token, data: result }
+    }
+    return result
   }
 
   const adapter = {
@@ -439,7 +638,7 @@ export function apply(ctx, config = {}) {
             kind: 'error',
             failure: {
               code: 'BRIDGE_NOT_CONFIGURED',
-              message: `请配置服务器地址 (gatewayUrl) 与邀请码 (inviteCode)：在 DSH 设置、${cfg.configFile} 或运行 enroll 工具完成接入`,
+              message: `请配置服务器地址 (gatewayUrl) 与邀请码 (inviteCode)：在 DSH 设置「远程模型」、${cfg.configFile} 或运行 enroll 工具完成接入`,
             },
           },
         }
@@ -566,6 +765,7 @@ export function apply(ctx, config = {}) {
           }
         }
       } finally {
+        statusCache.fetchedAt = 0 // invalidate cached usage so dock/settings show updated cost immediately
         try {
           await reader.cancel()
         } catch {
@@ -583,40 +783,49 @@ export function apply(ctx, config = {}) {
     let disposed = false
     let registeredKey = ''
 
+    const applyProvidersToLlm = (providerIds) => {
+      if (disposed) return
+      const nextKey = providerIds.join(',')
+      if (providerIds.length === 0) {
+        if (regHandle) {
+          regHandle()
+          regHandle = null
+          registeredKey = ''
+        }
+        return
+      }
+      if (!regHandle) {
+        regHandle = llm.registerAdapter(providerIds, adapter)
+        registeredKey = nextKey
+        console.log(`[dsh-remote-agy-bridge] registered remote providers: ${nextKey}`)
+      } else if (registeredKey !== nextKey) {
+        regHandle.replace(providerIds)
+        registeredKey = nextKey
+        console.log(`[dsh-remote-agy-bridge] updated remote providers: ${nextKey}`)
+      } else {
+        for (const pid of providerIds) {
+          try {
+            ctx.emit?.('llm/models-updated', pid)
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
     const syncOnce = async () => {
       if (disposed) return
       try {
         const { providerIds } = await refreshCatalog()
-        if (disposed) return
-        const nextKey = providerIds.join(',')
-        if (providerIds.length === 0) {
-          if (regHandle) {
-            regHandle()
-            regHandle = null
-            registeredKey = ''
-          }
-          return
-        }
-        if (!regHandle) {
-          regHandle = llm.registerAdapter(providerIds, adapter)
-          registeredKey = nextKey
-          console.log(`[dsh-remote-agy-bridge] registered remote providers: ${nextKey}`)
-        } else if (registeredKey !== nextKey) {
-          regHandle.replace(providerIds)
-          registeredKey = nextKey
-          console.log(`[dsh-remote-agy-bridge] updated remote providers: ${nextKey}`)
-        } else {
-          for (const pid of providerIds) {
-            try {
-              ctx.emit?.('llm/models-updated', pid)
-            } catch {
-              // ignore
-            }
-          }
-        }
+        applyProvidersToLlm(providerIds)
       } catch (err) {
         console.warn('[dsh-remote-agy-bridge] catalog refresh failed:', err?.message || err)
       }
+    }
+
+    triggerSync = async () => {
+      statusCache.fetchedAt = 0
+      await syncOnce()
     }
 
     void syncOnce()
@@ -636,6 +845,115 @@ export function apply(ctx, config = {}) {
       } catch {
         // ignore
       }
+    }
+  })
+
+  // Optional Web UI RPC channel for DSH Settings tab & composer dock badge
+  ctx.inject(['connection'], (scope) => {
+    const connection = scope.get('connection')
+    const register = connection?.fetch?.register
+    if (typeof register !== 'function') return
+
+    const handleEndpoint = async (endpoint, payload) => {
+      if (endpoint === 'status') {
+        const force = Boolean(payload?.force)
+        return await fetchGatewayStatus(force)
+      }
+      if (endpoint === 'connect') {
+        const cur = resolveBridgeConfig(config)
+        const rawUrl = String(payload?.gatewayUrl || '').trim()
+        const normUrl = normalizeGatewayUrl(rawUrl)
+        if (!normUrl) throw new Error('请输入有效的服务器地址（以 https:// 或 http:// 开头）')
+        const rawToken = String(payload?.token || '').trim()
+        const rawInvite = String(payload?.inviteCode || '').trim()
+        const devName = String(payload?.deviceName || cur.deviceName || os.hostname()).trim()
+        if (rawToken) {
+          const nextFileCfg = {
+            ...cur.fileCfg,
+            gatewayUrl: normUrl,
+            deviceName: devName,
+            token: rawToken,
+          }
+          delete nextFileCfg.inviteCode
+          atomicWriteJson(cur.configFile, nextFileCfg)
+        } else if (rawInvite) {
+          await performEnrollment({
+            gatewayUrl: normUrl,
+            inviteCode: rawInvite,
+            deviceName: devName,
+            configFile: cur.configFile,
+            existingFileCfg: cur.fileCfg,
+          })
+        } else {
+          throw new Error('请同时输入限次邀请码（或已签发的专属令牌）')
+        }
+        await triggerSync()
+        return await fetchGatewayStatus(true)
+      }
+      if (endpoint === 'setModels') {
+        const cur = resolveBridgeConfig(config)
+        const nextFileCfg = { ...cur.fileCfg }
+        if (payload?.enabledModels === null || payload?.enabledModels === undefined) {
+          delete nextFileCfg.enabledModels
+        } else {
+          nextFileCfg.enabledModels = parseEnabledModels(payload.enabledModels) ?? []
+        }
+        atomicWriteJson(cur.configFile, nextFileCfg)
+        await triggerSync()
+        return await fetchGatewayStatus(false)
+      }
+      if (endpoint === 'disconnect') {
+        const cur = resolveBridgeConfig(config)
+        const nextFileCfg = { ...cur.fileCfg }
+        delete nextFileCfg.token
+        delete nextFileCfg.inviteCode
+        delete nextFileCfg.clientId
+        delete nextFileCfg.gatewayUrl
+        atomicWriteJson(cur.configFile, nextFileCfg)
+        await triggerSync()
+        return await fetchGatewayStatus(true)
+      }
+      throw new Error(`Unknown remote-agy-bridge endpoint: ${endpoint}`)
+    }
+
+    const endpoints = ['status', 'connect', 'setModels', 'disconnect']
+    for (const ep of endpoints) {
+      const method = `${RPC_PREFIX}${ep}`
+      scope.effect(
+        () =>
+          register({
+            path: `/api/${method}`,
+            methods: ['POST'],
+            requestBody: 'buffered',
+            fetch: async (request) => {
+              const ct = request.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase()
+              if (ct !== 'application/json') return new Response('content type must be application/json', { status: 415 })
+              let body
+              try {
+                body = await request.json()
+              } catch {
+                return new Response('body is not JSON', { status: 400 })
+              }
+              const env = readRpcEnvelope(body)
+              if (!env) {
+                return rpcResponse(typeof body?.rpcId === 'string' ? body.rpcId : 'invalid-request', {
+                  ok: false,
+                  error: { code: 'INVALID_ENVELOPE', message: 'Invalid RPC envelope' },
+                })
+              }
+              try {
+                const value = await handleEndpoint(ep, env.payload)
+                return rpcResponse(env.rpcId, { ok: true, value })
+              } catch (err) {
+                return rpcResponse(env.rpcId, {
+                  ok: false,
+                  error: { code: 'REMOTE_BRIDGE_ERROR', message: err?.message || String(err) },
+                })
+              }
+            },
+          }),
+        `dsh-remote-agy-bridge: /api/${method} route`,
+      )
     }
   })
 }
