@@ -131,6 +131,7 @@ window.__ModuleLoader__.load({
     async function callBridgeRpc(rpc, endpoint, payload) {
       var method = 'remote-agy-bridge.' + endpoint
       if (typeof fetch === 'function') {
+        var env = null
         try {
           var rpcId = 'rb-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
           var resp = await fetch('/api/' + method, {
@@ -145,15 +146,16 @@ window.__ModuleLoader__.load({
             }),
           })
           if (resp && resp.ok) {
-            var env = await resp.json()
-            var inner = env && env.type === 'server-response' ? env.result : env
-            return unwrapRpcResult(inner)
-          }
-          if (!rpc || typeof rpc.call !== 'function') {
+            env = await resp.json()
+          } else if (!rpc || typeof rpc.call !== 'function') {
             throw new Error('HTTP ' + (resp ? resp.status : 'unknown'))
           }
         } catch (err) {
           if (!rpc || typeof rpc.call !== 'function') throw err
+        }
+        if (env !== null) {
+          var inner = env && env.type === 'server-response' ? env.result : env
+          return unwrapRpcResult(inner)
         }
       }
       var raw = await rpc.call('/api', method, payload || {})

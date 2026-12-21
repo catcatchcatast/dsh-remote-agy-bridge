@@ -49,7 +49,7 @@ dsh plugin --profile web add github:catcatchcatast/dsh-remote-agy-bridge
    - **我的用量统计**（今日 / 本月 / 累计 Token 与 API 折算费用）
    - **总库剩余额度**（Antigravity / GPT 订阅窗口进度条与 DeepSeek 总库余额）
    - **本机可用模型筛选**（按需勾选放进本机 DSH 的模型，点击保存立即生效）
-3. 聊天输入框底栏也会自动显示精简状态条（`已用 ¥x.xx (xxK) ｜ 总库 ...`），点击即可刷新。
+3. 聊天输入框底栏也会自动显示精简状态条（`已用 x.xx 元 (xxK) ｜ 总库 ...`），点击即可刷新。
 
 ### 方式二：交互式命令行接入
 
