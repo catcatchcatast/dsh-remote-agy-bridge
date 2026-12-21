@@ -16,7 +16,7 @@ window.__ModuleLoader__.load({
 
     function fmtCny(n) {
       var v = Number(n || 0)
-      return '¥' + (v >= 10 ? v.toFixed(2) : v.toFixed(4))
+      return (v >= 10 ? v.toFixed(2) : v.toFixed(4)) + ' 元'
     }
 
     function fmtUsd(n) {
@@ -115,6 +115,51 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function unwrapRpcResult(res) {
+      if (res && typeof res === 'object' && typeof res.ok === 'boolean') {
+        if (!res.ok) {
+          var errMsg = (res.error && res.error.message)
+            ? res.error.message
+            : (typeof res.error === 'string' ? res.error : 'RPC 调用失败')
+          throw new Error(errMsg)
+        }
+        if ('value' in res) return res.value
+      }
+      return res
+    }
+
+    async function callBridgeRpc(rpc, endpoint, payload) {
+      var method = 'remote-agy-bridge.' + endpoint
+      if (typeof fetch === 'function') {
+        try {
+          var rpcId = 'rb-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
+          var resp = await fetch('/api/' + method, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({
+              type: 'client-request',
+              rpcId: rpcId,
+              method: method,
+              payload: payload || {},
+            }),
+          })
+          if (resp && resp.ok) {
+            var env = await resp.json()
+            var inner = env && env.type === 'server-response' ? env.result : env
+            return unwrapRpcResult(inner)
+          }
+          if (!rpc || typeof rpc.call !== 'function') {
+            throw new Error('HTTP ' + (resp ? resp.status : 'unknown'))
+          }
+        } catch (err) {
+          if (!rpc || typeof rpc.call !== 'function') throw err
+        }
+      }
+      var raw = await rpc.call('/api', method, payload || {})
+      return unwrapRpcResult(raw)
+    }
+
     function RemoteBridgeSettingsSection(props) {
       var rpc = props.rpc
       var statePair = React.useState(null)
@@ -154,7 +199,7 @@ window.__ModuleLoader__.load({
       async function loadStatus(force) {
         setLoading(true)
         try {
-          var res = await rpc.call('/api', 'remote-agy-bridge.status', { force: Boolean(force) })
+          var res = await callBridgeRpc(rpc, 'status', { force: Boolean(force) })
           hydrateFromStatus(res)
           if (res && res.error) setMsg('连接提示：' + res.error)
         } catch (err) {
@@ -172,7 +217,7 @@ window.__ModuleLoader__.load({
         if (e && e.preventDefault) e.preventDefault()
         setMsg('正在连接服务器并换领设备专属令牌...')
         try {
-          var res = await rpc.call('/api', 'remote-agy-bridge.connect', {
+          var res = await callBridgeRpc(rpc, 'connect', {
             gatewayUrl: urlInput.trim(),
             inviteCode: codeInput.trim(),
             deviceName: nameInput.trim(),
@@ -188,7 +233,7 @@ window.__ModuleLoader__.load({
       async function onDisconnect() {
         setMsg('正在断开连接...')
         try {
-          var res = await rpc.call('/api', 'remote-agy-bridge.disconnect', {})
+          var res = await callBridgeRpc(rpc, 'disconnect', {})
           hydrateFromStatus(res)
           setMsg('已断开远程模型网关连接。')
         } catch (err) {
@@ -205,7 +250,7 @@ window.__ModuleLoader__.load({
         }
         setMsg('正在保存本机模型筛选配置...')
         try {
-          var res = await rpc.call('/api', 'remote-agy-bridge.setModels', { enabledModels: payloadModels })
+          var res = await callBridgeRpc(rpc, 'setModels', { enabledModels: payloadModels })
           hydrateFromStatus(res)
           var enabledCount = (res.catalog || []).filter(function (m) { return m.enabled }).length
           setMsg(useMode === 'all' ? '已恢复全部放行（共 ' + enabledCount + ' 个模型）。' : '已保存！本机 DSH 当前仅展示勾选的 ' + enabledCount + ' 个模型。')
@@ -281,7 +326,7 @@ window.__ModuleLoader__.load({
               h('div', { style: styles.cardHead },
                 h('div', null,
                   h('h3', { style: styles.title }, '我的用量统计（Token 与 API 折算价格）'),
-                  h('div', { style: styles.sub }, '仅展示当前授权设备的个人消耗，按官方 API 单价实时折算。')
+                  h('div', { style: styles.sub }, '仅展示当前授权设备的个人消耗，统一按人民币（CNY）实时计费。')
                 )
               ),
               meClient
@@ -300,7 +345,7 @@ window.__ModuleLoader__.load({
                       h('div', { style: styles.kpi },
                         h('div', { style: styles.sub }, '累计折算费用'),
                         h('div', { style: styles.kpiVal }, fmtCny(meClient.total && meClient.total.costCny)),
-                        h('div', { style: styles.sub }, fmtUsd(meClient.total && meClient.total.costUsd) + ' · ' + (meClient.total ? meClient.total.requests : 0) + ' 次')
+                        h('div', { style: styles.sub }, (meClient.total ? meClient.total.requests : 0) + ' 次 · ' + fmtTok(meClient.total && meClient.total.totalTokens))
                       ),
                       h('div', { style: styles.kpi },
                         h('div', { style: styles.sub }, '累计 Token 构成'),
@@ -375,7 +420,7 @@ window.__ModuleLoader__.load({
                       ? h('span', { style: styles.badge }, '可用')
                       : h('span', { style: styles.badgeWarn }, '暂未开放'),
                     pool.deepseek && pool.deepseek.balanceAvailable
-                      ? h('strong', { style: { marginLeft: 'auto' } }, '总库可用余额：' + (pool.deepseek.currency || 'CNY') + ' ' + Number(pool.deepseek.totalBalance).toFixed(2))
+                      ? h('strong', { style: { marginLeft: 'auto' } }, '总库可用余额：' + Number(pool.deepseek.totalBalance).toFixed(2) + ' 元')
                       : null
                   )
                 )
@@ -468,7 +513,7 @@ window.__ModuleLoader__.load({
 
       async function refresh(force) {
         try {
-          var res = await rpc.call('/api', 'remote-agy-bridge.status', { force: Boolean(force) })
+          var res = await callBridgeRpc(rpc, 'status', { force: Boolean(force) })
           setSt(res)
         } catch {
           // ignore silent dock poll errors
@@ -500,7 +545,7 @@ window.__ModuleLoader__.load({
         poolParts.push('GPT ' + Math.round(minGptGroup.remainingPct) + '%' + (gptCd ? '(' + gptCd + ')' : ''))
       }
       if (pool.deepseek && (pool.deepseek.available || pool.deepseek.loggedIn) && pool.deepseek.balanceAvailable) {
-        poolParts.push('DS ¥' + Number(pool.deepseek.totalBalance).toFixed(1))
+        poolParts.push('DS ' + Number(pool.deepseek.totalBalance).toFixed(1) + ' 元')
       }
       if (poolParts.length > 0) parts.push('总库 ' + poolParts.join(' · '))
       if (parts.length === 0) parts.push('远程网关已连接')
