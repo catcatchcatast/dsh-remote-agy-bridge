@@ -43,6 +43,64 @@ const REQUEST_COMPRESS_MIN_BYTES = 2048
 const IMAGE_TARGET_MAX_EDGE = 1568
 const IMAGE_TARGET_MAX_BYTES = 512 * 1024
 const CLIENT_IMAGE_CACHE_MAX_ITEMS = 512
+const STREAM_PRE_BYTE_RETRY_DELAYS_MS = [1000, 2000, 4000, 6000]
+const TRANSIENT_HTTP_STATUSES = new Set([502, 503, 504])
+const EMPTY_CATALOG_GRACE_MS = 3 * 60_000
+
+function isAbortError(err, signal) {
+  return Boolean(signal?.aborted) || err?.name === 'AbortError' || err?.code === 'ABORT_ERR'
+}
+
+function sleepWithSignal(ms, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(Object.assign(new Error('Request aborted'), { name: 'AbortError' }))
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(Object.assign(new Error('Request aborted'), { name: 'AbortError' }))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener?.('abort', onAbort, { once: true })
+  })
+}
+
+export async function fetchStreamWithRetry(
+  url,
+  init,
+  { retryDelaysMs = STREAM_PRE_BYTE_RETRY_DELAYS_MS, fetchImpl = fetch } = {},
+) {
+  const delays = Array.isArray(retryDelaysMs) ? retryDelaysMs : []
+  const totalAttempts = delays.length + 1
+  const signal = init?.signal
+  let lastResp = null
+  let lastErr = null
+
+  for (let attempt = 0; attempt < totalAttempts; attempt++) {
+    try {
+      const resp = await fetchImpl(url, init)
+      if (!TRANSIENT_HTTP_STATUSES.has(resp.status) || attempt === totalAttempts - 1) {
+        return resp
+      }
+      lastResp = resp
+      try {
+        await resp.body?.cancel?.()
+      } catch {
+        // ignore
+      }
+    } catch (err) {
+      if (isAbortError(err, signal)) throw err
+      lastErr = err
+      if (attempt === totalAttempts - 1) throw err
+    }
+    await sleepWithSignal(delays[attempt], signal)
+  }
+  if (lastResp) return lastResp
+  throw lastErr || new Error('Remote gateway unreachable')
+}
 const gzipAsync = promisify(zlib.gzip)
 const zstdCompressAsync = typeof zlib.zstdCompress === 'function' ? promisify(zlib.zstdCompress) : null
 
@@ -545,6 +603,7 @@ export function apply(ctx, config = {}) {
 
   // Short cache for gateway /api/v1/status so dock badge + settings stay responsive
   let statusCache = { fetchedAt: 0, gatewayUrl: '', token: '', data: null }
+  let emptyCatalogSince = 0
   const gatewayStateByKey = new Map()
 
   function getGatewayRuntimeState(cfg) {
@@ -646,9 +705,10 @@ export function apply(ctx, config = {}) {
     return { changed: prevSig !== nextSig, providerIds }
   }
 
-  async function refreshCatalog() {
+  async function refreshCatalog(opts = {}) {
     const cfg = await ensureEnrolledToken(config)
     if (!cfg.gatewayUrl || !cfg.token) {
+      emptyCatalogSince = 0
       fullServerCatalog = []
       modelsByLocalProvider = new Map()
       resolvedByKey = new Map()
@@ -665,6 +725,7 @@ export function apply(ctx, config = {}) {
     const resp = await fetch(`${cfg.gatewayUrl}/api/v1/llm/models`, {
       method: 'GET',
       headers: { authorization: `Bearer ${cfg.token}` },
+      signal: AbortSignal.timeout(12_000),
     })
     if (!resp.ok) {
       throw new Error(`Remote gateway HTTP ${resp.status}`)
@@ -675,6 +736,26 @@ export function apply(ctx, config = {}) {
     }
 
     observeGatewayCapabilities(cfg, json.capabilities)
+    const graceMs =
+      typeof opts.emptyGraceMs === 'number' && Number.isFinite(opts.emptyGraceMs)
+        ? opts.emptyGraceMs
+        : typeof config?.emptyCatalogGraceMs === 'number' && Number.isFinite(config.emptyCatalogGraceMs)
+          ? config.emptyCatalogGraceMs
+          : EMPTY_CATALOG_GRACE_MS
+
+    if (json.models.length === 0 && fullServerCatalog.length > 0 && !opts.bypassEmptyGrace) {
+      const now = Date.now()
+      if (!emptyCatalogSince) {
+        emptyCatalogSince = now
+        console.warn('[dsh-remote-agy-bridge] gateway temporarily returned 0 models; preserving cached catalog during grace window')
+      }
+      if (now - emptyCatalogSince < graceMs) {
+        return { ...rebuildFilteredCatalog(cfg), preservedStale: true }
+      }
+    } else {
+      emptyCatalogSince = 0
+    }
+
     fullServerCatalog = json.models
     return rebuildFilteredCatalog(cfg)
   }
@@ -886,6 +967,10 @@ export function apply(ctx, config = {}) {
         ...(isAux && options.purpose !== undefined ? { purpose: options.purpose } : {}),
       }
 
+      const retryDelaysMs = Array.isArray(config?.streamRetryDelaysMs)
+        ? config.streamRetryDelaysMs
+        : STREAM_PRE_BYTE_RETRY_DELAYS_MS
+
       const sendStreamRequest = async (reqPayload) => {
         const encoded = await encodeRequestBody(reqPayload, gwState.capabilities)
         const headers = {
@@ -893,15 +978,36 @@ export function apply(ctx, config = {}) {
           authorization: `Bearer ${cfg.token}`,
           ...(encoded.encoding ? { 'content-encoding': encoded.encoding } : {}),
         }
-        return fetch(`${cfg.gatewayUrl}/api/v1/llm/stream`, {
-          method: 'POST',
-          headers,
-          body: encoded.body,
-          signal: options.signal,
-        })
+        return fetchStreamWithRetry(
+          `${cfg.gatewayUrl}/api/v1/llm/stream`,
+          {
+            method: 'POST',
+            headers,
+            body: encoded.body,
+            signal: options.signal,
+          },
+          { retryDelaysMs },
+        )
       }
 
-      let resp = await sendStreamRequest(payload)
+      let resp
+      try {
+        resp = await sendStreamRequest(payload)
+      } catch (err) {
+        yield {
+          type: 'finish',
+          reason: isAbortError(err, options.signal)
+            ? { kind: 'aborted', failure: { code: 'ABORTED', message: err?.message || 'Request aborted' } }
+            : {
+                kind: 'error',
+                failure: {
+                  code: 'GATEWAY_NETWORK_ERROR',
+                  message: err?.cause?.message || err?.message || String(err),
+                },
+              },
+        }
+        return
+      }
       let respBootId = resp.headers?.get?.('x-gateway-boot-id') || null
       if (respBootId) observeGatewayCapabilities(cfg, null, respBootId)
 
@@ -925,7 +1031,23 @@ export function apply(ctx, config = {}) {
             serializedResult.uploadedHashesInThisRequest.add(h)
           }
           payload = { ...payload, messages: hydrated.messages }
-          resp = await sendStreamRequest(payload)
+          try {
+            resp = await sendStreamRequest(payload)
+          } catch (err) {
+            yield {
+              type: 'finish',
+              reason: isAbortError(err, options.signal)
+                ? { kind: 'aborted', failure: { code: 'ABORTED', message: err?.message || 'Request aborted' } }
+                : {
+                    kind: 'error',
+                    failure: {
+                      code: 'GATEWAY_NETWORK_ERROR',
+                      message: err?.cause?.message || err?.message || String(err),
+                    },
+                  },
+            }
+            return
+          }
           respBootId = resp.headers?.get?.('x-gateway-boot-id') || null
           if (respBootId) observeGatewayCapabilities(cfg, null, respBootId)
         } else {
