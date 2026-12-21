@@ -2,6 +2,8 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { createPluginUpdater } from './updater.mjs'
 
 export const name = 'dsh-remote-agy-bridge'
 export const inject = ['llm']
@@ -30,7 +32,10 @@ try {
   // @deepseek-ai/schemastery not present outside DSH runtime; skip schema export.
 }
 
+const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url))
 const MODEL_REFRESH_MS = 60_000
+const AUTO_UPDATE_INITIAL_DELAY_MS = 30_000
+const AUTO_UPDATE_INTERVAL_MS = 6 * 3600_000
 const RPC_PREFIX = 'remote-agy-bridge.'
 
 const FAMILY_META = {
@@ -171,7 +176,14 @@ function resolveBridgeConfig(config = {}) {
     enabledModels = parseEnabledModels(process.env.DSH_REMOTE_AGY_MODELS)
   }
 
-  return { gatewayUrl, token, inviteCode, clientId, deviceName, providerId, providerName, enabledModels, configFile, fileCfg }
+  let autoUpdate = true
+  if (typeof fileCfg.autoUpdate === 'boolean') {
+    autoUpdate = fileCfg.autoUpdate
+  } else if (process.env.DSH_REMOTE_AGY_AUTO_UPDATE === '0' || process.env.DSH_REMOTE_AGY_AUTO_UPDATE === 'false') {
+    autoUpdate = false
+  }
+
+  return { gatewayUrl, token, inviteCode, clientId, deviceName, providerId, providerName, enabledModels, autoUpdate, configFile, fileCfg }
 }
 
 let enrollInFlight = null
@@ -396,6 +408,7 @@ export function apply(ctx, config = {}) {
 
   // Short cache for gateway /api/v1/status so dock badge + settings stay responsive
   let statusCache = { fetchedAt: 0, gatewayUrl: '', token: '', data: null }
+  const pluginUpdater = createPluginUpdater({ pluginDir: PLUGIN_DIR, pkgName: name })
 
   function localProviderSpecForFamily(family, cfg) {
     if (family === 'antigravity') {
@@ -498,6 +511,7 @@ export function apply(ctx, config = {}) {
         catalog: [],
         me: null,
         pool: null,
+        pluginUpdate: pluginUpdater.getSnapshot(cfg.autoUpdate),
         fetchedAt: new Date().toISOString(),
         error: null,
       }
@@ -515,6 +529,7 @@ export function apply(ctx, config = {}) {
       return {
         ...cached,
         enabledModels: cfg.enabledModels,
+        pluginUpdate: pluginUpdater.getSnapshot(cfg.autoUpdate),
         catalog: (cached.catalog || []).map((m) => ({
           ...m,
           key: `${m.providerFamily}/${m.id}`,
@@ -566,6 +581,10 @@ export function apply(ctx, config = {}) {
       })),
       me: remoteData?.me || null,
       pool: remoteData?.pool || null,
+      pluginRelease: remoteData?.pluginRelease || null,
+      pluginUpdate: remoteData?.pluginRelease
+        ? pluginUpdater.observeRelease(remoteData.pluginRelease, cfg, { autoApply: true })
+        : pluginUpdater.getSnapshot(cfg.autoUpdate),
       fetchedAt: new Date().toISOString(),
       error: remoteError,
     }
@@ -836,10 +855,27 @@ export function apply(ctx, config = {}) {
     const timer = setInterval(() => void syncOnce(), MODEL_REFRESH_MS)
     timer.unref?.()
 
+    const runBackgroundUpdateCheck = async () => {
+      if (disposed) return
+      try {
+        const cfg = resolveBridgeConfig(config)
+        if (!cfg.gatewayUrl || !cfg.token) return
+        await fetchGatewayStatus(true)
+      } catch {
+        // silent background check
+      }
+    }
+    const updateBootTimer = setTimeout(() => void runBackgroundUpdateCheck(), AUTO_UPDATE_INITIAL_DELAY_MS)
+    updateBootTimer.unref?.()
+    const updateTimer = setInterval(() => void runBackgroundUpdateCheck(), AUTO_UPDATE_INTERVAL_MS)
+    updateTimer.unref?.()
+
     return () => {
       disposed = true
       clearTimeout(bootRetry)
       clearInterval(timer)
+      clearTimeout(updateBootTimer)
+      clearInterval(updateTimer)
       try {
         regHandle?.()
       } catch {
@@ -913,10 +949,36 @@ export function apply(ctx, config = {}) {
         await triggerSync()
         return await fetchGatewayStatus(true)
       }
+      if (endpoint === 'checkUpdate' || endpoint === 'applyUpdate') {
+        const st = await fetchGatewayStatus(true)
+        const cfg = resolveBridgeConfig(config)
+        const rel = st?.pluginRelease || pluginUpdater.getLatestRelease()
+        const shouldApply = endpoint === 'applyUpdate' || Boolean(payload?.apply) || cfg.autoUpdate !== false
+        if (rel && shouldApply) {
+          const snap = await pluginUpdater.applyRelease(rel, cfg)
+          return { ...st, pluginUpdate: snap }
+        }
+        return { ...st, pluginUpdate: pluginUpdater.getSnapshot(cfg.autoUpdate) }
+      }
+      if (endpoint === 'setAutoUpdate') {
+        const enabled = Boolean(payload?.enabled)
+        const cur = resolveBridgeConfig(config)
+        const nextFileCfg = { ...cur.fileCfg, autoUpdate: enabled }
+        atomicWriteJson(cur.configFile, nextFileCfg)
+        const st = await fetchGatewayStatus(true)
+        if (enabled) {
+          const rel = st?.pluginRelease || pluginUpdater.getLatestRelease()
+          if (rel) {
+            const snap = await pluginUpdater.applyRelease(rel, { ...cur, autoUpdate: true })
+            return { ...st, pluginUpdate: snap }
+          }
+        }
+        return { ...st, pluginUpdate: pluginUpdater.getSnapshot(enabled) }
+      }
       throw new Error(`Unknown remote-agy-bridge endpoint: ${endpoint}`)
     }
 
-    const endpoints = ['status', 'connect', 'setModels', 'disconnect']
+    const endpoints = ['status', 'connect', 'setModels', 'disconnect', 'checkUpdate', 'applyUpdate', 'setAutoUpdate']
     for (const ep of endpoints) {
       const method = `${RPC_PREFIX}${ep}`
       scope.effect(

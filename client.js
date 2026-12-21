@@ -248,6 +248,43 @@ window.__ModuleLoader__.load({
         }
       }
 
+      async function onCheckUpdate(applyNow) {
+        setMsg(applyNow ? '正在下载并校验最新插件包...' : '正在检查服务端插件版本...')
+        try {
+          var ep = applyNow ? 'applyUpdate' : 'checkUpdate'
+          var res = await callBridgeRpc(rpc, ep, applyNow ? { apply: true } : {})
+          hydrateFromStatus(res)
+          var pu = res && res.pluginUpdate
+          if (pu && pu.error) {
+            setMsg('插件更新失败：' + pu.error)
+          } else if (pu && pu.restartRequired) {
+            setMsg('插件已更新至 v' + pu.stagedVersion + ' 并同步本地缓存，下次重启 DSH 后生效。')
+          } else if (pu && pu.updateAvailable) {
+            setMsg('发现新版本 v' + pu.latestVersion + '，可点击「立即更新」落盘。')
+          } else {
+            setMsg('当前插件已是最新版本（v' + (pu ? pu.currentVersion : '-') + '）。')
+          }
+        } catch (err) {
+          setMsg('检查更新失败：' + (err && err.message ? err.message : String(err)))
+        }
+      }
+
+      async function onToggleAutoUpdate(enabled) {
+        setMsg(enabled ? '正在开启后台自动静默更新...' : '正在关闭后台自动静默更新...')
+        try {
+          var res = await callBridgeRpc(rpc, 'setAutoUpdate', { enabled: Boolean(enabled) })
+          hydrateFromStatus(res)
+          var pu = res && res.pluginUpdate
+          if (enabled && pu && pu.restartRequired) {
+            setMsg('已开启后台静默更新，并已自动预更新至 v' + pu.stagedVersion + '（下次重启 DSH 生效）。')
+          } else {
+            setMsg(enabled ? '已开启后台自动静默更新（下载校验后落盘，重启生效）。' : '已关闭后台自动更新（将仅提示新版本）。')
+          }
+        } catch (err) {
+          setMsg('保存自动更新开关失败：' + (err && err.message ? err.message : String(err)))
+        }
+      }
+
       async function onSaveModels(nextMode, nextMap) {
         var useMode = nextMode || filterMode
         var useMap = nextMap || selectedMap
@@ -509,7 +546,57 @@ window.__ModuleLoader__.load({
                     )
                   })
             )
-          : null
+          : null,
+
+        // 5. Plugin Version & Auto-Update (Mode A: background silent staging, restart to activate)
+        (function () {
+          var pu = data && data.pluginUpdate ? data.pluginUpdate : null
+          if (!pu) return null
+          var badgeStyle = pu.restartRequired
+            ? styles.badge
+            : (pu.updateAvailable || pu.error ? styles.badgeWarn : styles.badge)
+          var badgeText = pu.status === 'updating'
+            ? '正在后台更新...'
+            : pu.restartRequired
+              ? ('已预更新至 v' + pu.stagedVersion + ' · 重启 DSH 生效')
+              : pu.updateAvailable
+                ? ('发现新版本 v' + pu.latestVersion)
+                : pu.error
+                  ? '更新异常'
+                  : '已是最新'
+          return h('div', { style: styles.card },
+            h('div', { style: styles.cardHead },
+              h('div', null,
+                h('div', { style: styles.row },
+                  h('h3', { style: styles.title }, '客户端插件版本与自动更新'),
+                  h('span', { style: badgeStyle }, badgeText)
+                ),
+                h('div', { style: styles.sub },
+                  '当前运行：v' + pu.currentVersion +
+                  (pu.latestVersion ? (' ｜ 服务端最新：v' + pu.latestVersion) : '') +
+                  (pu.restartRequired ? (' ｜ 磁盘已就绪：v' + pu.stagedVersion + (pu.artifactSynced ? '（已同步缓存包）' : '')) : '')
+                )
+              ),
+              h('div', { style: styles.row },
+                pu.updateAvailable && !pu.restartRequired
+                  ? h('button', { style: styles.btnPrimary, onClick: function () { onCheckUpdate(true) } }, '立即更新')
+                  : null,
+                h('button', { style: styles.btn, onClick: function () { onCheckUpdate(false) } }, '检查更新')
+              )
+            ),
+            h('label', { style: Object.assign({}, styles.row, { cursor: 'pointer', fontSize: '12px', marginTop: '4px' }) },
+              h('input', {
+                type: 'checkbox',
+                checked: pu.autoUpdate !== false,
+                onChange: function (e) { onToggleAutoUpdate(e.target.checked) },
+              }),
+              h('span', null, '开启后台静默预更新（从当前网关下载并校验 SHA-256 后自动落盘，不中断对话，下次重启 DSH 生效）')
+            ),
+            pu.error
+              ? h('div', { style: { fontSize: '12px', color: '#d29922', marginTop: '6px' } }, '最近错误：' + pu.error)
+              : null
+          )
+        })()
       )
     }
 
