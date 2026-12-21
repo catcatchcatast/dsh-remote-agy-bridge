@@ -3,6 +3,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+import zlib from 'node:zlib'
 import { createPluginUpdater } from './updater.mjs'
 
 export const name = 'dsh-remote-agy-bridge'
@@ -37,6 +39,90 @@ const MODEL_REFRESH_MS = 60_000
 const AUTO_UPDATE_INITIAL_DELAY_MS = 30_000
 const AUTO_UPDATE_INTERVAL_MS = 6 * 3600_000
 const RPC_PREFIX = 'remote-agy-bridge.'
+const REQUEST_COMPRESS_MIN_BYTES = 2048
+const IMAGE_TARGET_MAX_EDGE = 1568
+const IMAGE_TARGET_MAX_BYTES = 512 * 1024
+const CLIENT_IMAGE_CACHE_MAX_ITEMS = 512
+const gzipAsync = promisify(zlib.gzip)
+const zstdCompressAsync = typeof zlib.zstdCompress === 'function' ? promisify(zlib.zstdCompress) : null
+
+function computeImageRequestTarget(image) {
+  const origW = Number(image?.width) || IMAGE_TARGET_MAX_EDGE
+  const origH = Number(image?.height) || IMAGE_TARGET_MAX_EDGE
+  const maxDim = Math.max(origW, origH, 1)
+  const scale = Math.min(1, IMAGE_TARGET_MAX_EDGE / maxDim)
+  return {
+    width: Math.max(1, Math.round(origW * scale)),
+    height: Math.max(1, Math.round(origH * scale)),
+    maxBytes: IMAGE_TARGET_MAX_BYTES,
+  }
+}
+
+export async function encodeRequestBody(payload, capabilities) {
+  const raw = Buffer.from(JSON.stringify(payload), 'utf8')
+  const algos = Array.isArray(capabilities?.requestCompression) ? capabilities.requestCompression : []
+  if (raw.length >= REQUEST_COMPRESS_MIN_BYTES && algos.length > 0) {
+    if (algos.includes('zstd') && zstdCompressAsync) {
+      try {
+        const compressed = await zstdCompressAsync(raw)
+        if (compressed.length < raw.length) {
+          return { body: compressed, encoding: 'zstd', rawBytes: raw.length, wireBytes: compressed.length }
+        }
+      } catch {
+        // fall through to gzip/raw
+      }
+    }
+    if (algos.includes('gzip')) {
+      try {
+        const compressed = await gzipAsync(raw, { level: 6 })
+        if (compressed.length < raw.length) {
+          return { body: compressed, encoding: 'gzip', rawBytes: raw.length, wireBytes: compressed.length }
+        }
+      } catch {
+        // fall through to raw
+      }
+    }
+  }
+  return { body: raw, encoding: null, rawBytes: raw.length, wireBytes: raw.length }
+}
+
+export function hydrateMissingImageRefs(messages, missingHashes, refPayloadsByHash) {
+  if (!Array.isArray(messages) || !(refPayloadsByHash instanceof Map) || refPayloadsByHash.size === 0) {
+    return { messages, hydratedHashes: [] }
+  }
+  const missingSet =
+    Array.isArray(missingHashes) && missingHashes.length > 0
+      ? new Set(missingHashes.map((h) => String(h || '').trim().toLowerCase()).filter(Boolean))
+      : null
+  const hydratedHashes = new Set()
+  const inlinedThisPass = new Set()
+  const nextMessages = messages.map((msg) => {
+    if (!msg || typeof msg !== 'object' || !Array.isArray(msg.content)) return msg
+    let changed = false
+    const nextContent = msg.content.map((block) => {
+      if (!block || typeof block !== 'object' || block.type !== 'ent-inline-image-ref') return block
+      const sha256 = String(block.sha256 || '').trim().toLowerCase()
+      if (!sha256) return block
+      if (missingSet !== null && !missingSet.has(sha256)) return block
+      // Only need to inline the first missing occurrence per sha256; gateway caches pass-1 and hydrates duplicates in pass-2
+      if (inlinedThisPass.has(sha256)) return block
+      const payload = refPayloadsByHash.get(sha256)
+      if (!payload) return block
+      changed = true
+      inlinedThisPass.add(sha256)
+      hydratedHashes.add(sha256)
+      return {
+        type: 'ent-inline-image',
+        sha256,
+        mediaType: payload.mediaType,
+        dataBase64: payload.dataBase64,
+        ...(payload.name ? { name: payload.name } : {}),
+      }
+    })
+    return changed ? { ...msg, content: nextContent } : msg
+  })
+  return { messages: nextMessages, hydratedHashes: [...hydratedHashes] }
+}
 
 const FAMILY_META = {
   antigravity: { defaultLocalId: 'remote-agy', defaultLabel: 'Remote Antigravity' },
@@ -256,10 +342,25 @@ function sanitizeClientSessionId(raw) {
   return cleaned || `s_${crypto.randomBytes(6).toString('hex')}`
 }
 
-async function serializeMessagesForGateway(messages, ctx) {
-  if (!Array.isArray(messages)) return []
-  const attachments = ctx.get?.('attachments')
-  const llm = ctx.get?.('llm')
+export async function serializeMessagesForGateway(messages, ctx, dedupOpts = null) {
+  if (!Array.isArray(messages)) {
+    return {
+      messages: [],
+      uploadedHashesInThisRequest: new Set(),
+      usedRefHashes: new Set(),
+      refPayloadsByHash: new Map(),
+    }
+  }
+  const attachments = ctx?.get?.('attachments')
+  const llm = ctx?.get?.('llm')
+  const imageDedupEnabled = dedupOpts?.imageDedupEnabled === true
+  const knownUploadedHashes = dedupOpts?.uploadedHashes instanceof Map ? dedupOpts.uploadedHashes : null
+  const signal = dedupOpts?.signal
+
+  const uploadedHashesInThisRequest = new Set()
+  const usedRefHashes = new Set()
+  const refPayloadsByHash = new Map()
+  const seenInThisRequest = new Set()
 
   const out = []
   for (const msg of messages) {
@@ -284,29 +385,60 @@ async function serializeMessagesForGateway(messages, ctx) {
         try {
           let buf = null
           let mediaType = block.attachment.mediaType || 'image/png'
-          if (attachments && typeof attachments.imageHostPath === 'function') {
+          // Prefer DSH's cached, quality-ladder request derivation (lossless passthrough for <= 512KB images;
+          // smart WebP/JPEG compression for large PNG screenshots) before falling back to raw file bytes.
+          if (attachments && typeof attachments.readImageRequest === 'function') {
+            try {
+              const target = computeImageRequestTarget(block.attachment)
+              const derived = await attachments.readImageRequest(block.attachment, target, signal)
+              if (derived?.data) {
+                buf = Buffer.isBuffer(derived.data) ? derived.data : Buffer.from(derived.data)
+                if (derived.mediaType) mediaType = derived.mediaType
+              }
+            } catch {
+              // fall back to imageHostPath below
+            }
+          }
+          if (!buf && attachments && typeof attachments.imageHostPath === 'function') {
             const hostPath = attachments.imageHostPath(block.attachment)
             if (typeof hostPath === 'string' && fs.existsSync(hostPath)) {
               buf = fs.readFileSync(hostPath)
             }
           }
-          if (!buf && attachments && typeof attachments.readImageRequest === 'function') {
-            const derived = await attachments.readImageRequest(block.attachment, {
-              width: block.attachment.width || 1280,
-              height: block.attachment.height || 1280,
-              maxBytes: 4 * 1024 * 1024,
-            })
-            if (derived?.data) {
-              buf = Buffer.isBuffer(derived.data) ? derived.data : Buffer.from(derived.data)
-              if (derived.mediaType) mediaType = derived.mediaType
-            }
-          }
           if (buf && buf.length > 0) {
+            const name = typeof block.attachment.name === 'string' && block.attachment.name.length > 0
+              ? block.attachment.name
+              : undefined
+            const sha256 = crypto.createHash('sha256').update(buf).digest('hex')
+            const alreadyOnGateway = imageDedupEnabled && knownUploadedHashes !== null && knownUploadedHashes.has(sha256)
+            const duplicateInSameRequest = imageDedupEnabled && seenInThisRequest.has(sha256)
+
+            if (alreadyOnGateway || duplicateInSameRequest) {
+              usedRefHashes.add(sha256)
+              if (!refPayloadsByHash.has(sha256)) {
+                refPayloadsByHash.set(sha256, {
+                  mediaType,
+                  dataBase64: buf.toString('base64'),
+                  ...(name ? { name } : {}),
+                })
+              }
+              nextContent.push({
+                type: 'ent-inline-image-ref',
+                sha256,
+                mediaType,
+                ...(name ? { name } : {}),
+              })
+              continue
+            }
+
+            seenInThisRequest.add(sha256)
+            uploadedHashesInThisRequest.add(sha256)
             nextContent.push({
               type: 'ent-inline-image',
+              ...(imageDedupEnabled ? { sha256 } : {}),
               mediaType,
               dataBase64: buf.toString('base64'),
-              ...(typeof block.attachment.name === 'string' ? { name: block.attachment.name } : {}),
+              ...(name ? { name } : {}),
             })
             continue
           }
@@ -338,7 +470,12 @@ async function serializeMessagesForGateway(messages, ctx) {
     }
     out.push({ ...msg, content: nextContent })
   }
-  return out
+  return {
+    messages: out,
+    uploadedHashesInThisRequest,
+    usedRefHashes,
+    refPayloadsByHash,
+  }
 }
 
 function buildCrossPlatformGuidance() {
@@ -408,6 +545,50 @@ export function apply(ctx, config = {}) {
 
   // Short cache for gateway /api/v1/status so dock badge + settings stay responsive
   let statusCache = { fetchedAt: 0, gatewayUrl: '', token: '', data: null }
+  const gatewayStateByKey = new Map()
+
+  function getGatewayRuntimeState(cfg) {
+    const tokenHash = crypto.createHash('sha256').update(String(cfg.token || '')).digest('hex').slice(0, 16)
+    const key = `${cfg.gatewayUrl || ''}::${tokenHash}`
+    let state = gatewayStateByKey.get(key)
+    if (!state) {
+      state = { capabilities: null, bootId: null, uploadedHashes: new Map() }
+      gatewayStateByKey.set(key, state)
+    }
+    return state
+  }
+
+  function observeGatewayCapabilities(cfg, capabilities, bootIdHeader = null) {
+    if (!cfg?.gatewayUrl || !cfg?.token) return
+    const state = getGatewayRuntimeState(cfg)
+    if (capabilities && typeof capabilities === 'object') {
+      state.capabilities = capabilities
+    }
+    const nextBootId =
+      (typeof capabilities?.gatewayBootId === 'string' && capabilities.gatewayBootId.trim()) ||
+      (typeof bootIdHeader === 'string' && bootIdHeader.trim()) ||
+      null
+    if (nextBootId) {
+      if (state.bootId && state.bootId !== nextBootId) {
+        state.uploadedHashes.clear()
+      }
+      state.bootId = nextBootId
+    }
+  }
+
+  function rememberUploadedHashes(cfg, hashes) {
+    if (!hashes || hashes.size === 0) return
+    const state = getGatewayRuntimeState(cfg)
+    const now = Date.now()
+    for (const h of hashes) {
+      if (state.uploadedHashes.has(h)) state.uploadedHashes.delete(h)
+      state.uploadedHashes.set(h, now)
+    }
+    while (state.uploadedHashes.size > CLIENT_IMAGE_CACHE_MAX_ITEMS) {
+      const oldest = state.uploadedHashes.keys().next().value
+      state.uploadedHashes.delete(oldest)
+    }
+  }
   const pluginUpdater = createPluginUpdater({ pluginDir: PLUGIN_DIR, pkgName: name })
 
   function localProviderSpecForFamily(family, cfg) {
@@ -493,6 +674,7 @@ export function apply(ctx, config = {}) {
       throw new Error(json?.error?.message || 'Invalid models payload')
     }
 
+    observeGatewayCapabilities(cfg, json.capabilities)
     fullServerCatalog = json.models
     return rebuildFilteredCatalog(cfg)
   }
@@ -550,6 +732,7 @@ export function apply(ctx, config = {}) {
       if (!resp.ok || !json?.ok) {
         remoteError = json?.error?.message || `Gateway HTTP ${resp.status}`
       } else {
+        observeGatewayCapabilities(cfg, json.capabilities)
         remoteData = json
       }
     } catch (err) {
@@ -605,7 +788,7 @@ export function apply(ctx, config = {}) {
       return undefined
     },
     imageRequestTarget(_provider, _model, image) {
-      return { width: image.width, height: image.height, maxBytes: image.bytes }
+      return computeImageRequestTarget(image)
     },
     async listModels(provider) {
       if (provider && modelsByLocalProvider.has(provider)) {
@@ -664,15 +847,21 @@ export function apply(ctx, config = {}) {
         return
       }
 
-      const serialized = await serializeMessagesForGateway(options.messages, ctx)
+      const gwState = getGatewayRuntimeState(cfg)
+      const imageDedupEnabled = gwState.capabilities?.imageDedup === true
+      const serializedResult = await serializeMessagesForGateway(options.messages, ctx, {
+        imageDedupEnabled,
+        uploadedHashes: gwState.uploadedHashes,
+        signal: options.signal,
+      })
       const isAux =
         typeof options.purpose === 'string' &&
         options.purpose.length > 0 &&
         options.purpose !== 'agent' &&
         options.purpose !== 'chat'
       const prepared = isAux
-        ? { messages: serialized, system: options.system }
-        : prependGuidance(serialized, options.system, guidance)
+        ? { messages: serializedResult.messages, system: options.system }
+        : prependGuidance(serializedResult.messages, options.system, guidance)
 
       const clientSessionId = isAux
         ? options.purpose === 'session-title'
@@ -682,7 +871,7 @@ export function apply(ctx, config = {}) {
 
       const upstreamFamily = localToFamily.get(options.provider) || options.provider || 'antigravity'
 
-      const payload = {
+      let payload = {
         provider: upstreamFamily,
         model: options.model,
         clientSessionId,
@@ -697,15 +886,63 @@ export function apply(ctx, config = {}) {
         ...(isAux && options.purpose !== undefined ? { purpose: options.purpose } : {}),
       }
 
-      const resp = await fetch(`${cfg.gatewayUrl}/api/v1/llm/stream`, {
-        method: 'POST',
-        headers: {
+      const sendStreamRequest = async (reqPayload) => {
+        const encoded = await encodeRequestBody(reqPayload, gwState.capabilities)
+        const headers = {
           'content-type': 'application/json',
           authorization: `Bearer ${cfg.token}`,
-        },
-        body: JSON.stringify(payload),
-        signal: options.signal,
-      })
+          ...(encoded.encoding ? { 'content-encoding': encoded.encoding } : {}),
+        }
+        return fetch(`${cfg.gatewayUrl}/api/v1/llm/stream`, {
+          method: 'POST',
+          headers,
+          body: encoded.body,
+          signal: options.signal,
+        })
+      }
+
+      let resp = await sendStreamRequest(payload)
+      let respBootId = resp.headers?.get?.('x-gateway-boot-id') || null
+      if (respBootId) observeGatewayCapabilities(cfg, null, respBootId)
+
+      // Transparent single retry on 409 IMAGE_CACHE_MISS (e.g. gateway restarted or LRU evicted)
+      if (resp.status === 409 && serializedResult.usedRefHashes.size > 0) {
+        let missJson = null
+        try {
+          missJson = await resp.json()
+        } catch {
+          missJson = null
+        }
+        if (missJson?.error?.code === 'IMAGE_CACHE_MISS') {
+          const missing = Array.isArray(missJson.error.missingHashes)
+            ? missJson.error.missingHashes
+            : [...serializedResult.usedRefHashes]
+          for (const h of missing) {
+            gwState.uploadedHashes.delete(String(h || '').trim().toLowerCase())
+          }
+          const hydrated = hydrateMissingImageRefs(payload.messages, missing, serializedResult.refPayloadsByHash)
+          for (const h of hydrated.hydratedHashes) {
+            serializedResult.uploadedHashesInThisRequest.add(h)
+          }
+          payload = { ...payload, messages: hydrated.messages }
+          resp = await sendStreamRequest(payload)
+          respBootId = resp.headers?.get?.('x-gateway-boot-id') || null
+          if (respBootId) observeGatewayCapabilities(cfg, null, respBootId)
+        } else {
+          yield {
+            type: 'finish',
+            reason: {
+              kind: 'error',
+              failure: {
+                code: String(missJson?.error?.code || 'GATEWAY_HTTP_409'),
+                message: String(missJson?.error?.message || 'Remote gateway returned HTTP 409'),
+                status: 409,
+              },
+            },
+          }
+          return
+        }
+      }
 
       if (!resp.ok || !resp.body) {
         let code = `GATEWAY_HTTP_${resp.status}`
@@ -722,6 +959,10 @@ export function apply(ctx, config = {}) {
           reason: { kind: 'error', failure: { code, message, status: resp.status } },
         }
         return
+      }
+
+      if (gwState.capabilities?.imageDedup === true) {
+        rememberUploadedHashes(cfg, serializedResult.uploadedHashesInThisRequest)
       }
 
       const reader = resp.body.getReader()
