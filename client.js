@@ -97,20 +97,25 @@ window.__ModuleLoader__.load({
     }
 
     function QuotaBar(props) {
-      var pct = Math.max(0, Math.min(100, Number(props.pct || 0)))
-      var color = pct <= 15 ? '#f85149' : pct <= 40 ? '#d29922' : '#2ea043'
+      var maxPct = Math.max(100, Number(props.maxPct || 100))
+      var pct = Math.max(0, Math.min(maxPct, Number(props.pct || 0)))
+      var barPct = Math.max(0, Math.min(100, (pct / maxPct) * 100))
+      var color = barPct <= 15 ? '#f85149' : barPct <= 40 ? '#d29922' : '#2ea043'
       var resetText = fmtResetTime(props.resetAt, props.resetInSec)
       var limitText = props.limitedUntil ? fmtResetTime(props.limitedUntil, null) : ''
+      var pctText = maxPct > 100
+        ? (Math.round(pct) + '% / ' + Math.round(maxPct) + '% 剩余')
+        : (Math.round(pct) + '% 剩余')
       return h('div', { style: { marginTop: '6px' } },
         h('div', { style: { display: 'flex', justifyContent: 'space-between', gap: '8px', fontSize: '12px', flexWrap: 'wrap' } },
           h('span', null, props.label),
           h('span', null,
-            Math.round(pct) + '% 剩余' +
+            pctText +
             (limitText ? ' · 限制至 ' + limitText : (resetText ? ' · 重置 ' + resetText : ''))
           )
         ),
         h('div', { style: styles.barWrap },
-          h('div', { style: { width: pct + '%', height: '100%', background: color } })
+          h('div', { style: { width: barPct + '%', height: '100%', background: color } })
         )
       )
     }
@@ -393,7 +398,7 @@ window.__ModuleLoader__.load({
                   ),
                   pool.antigravity && Array.isArray(pool.antigravity.groups) && pool.antigravity.groups.length > 0
                     ? pool.antigravity.groups.map(function (g, i) {
-                        return h(QuotaBar, { key: i, label: g.label, pct: g.remainingPct, resetAt: g.resetAt, resetInSec: g.resetInSec, limitedUntil: g.limitedUntil })
+                        return h(QuotaBar, { key: i, label: g.label, pct: g.remainingPct, maxPct: g.maxRemainingPct, resetAt: g.resetAt, resetInSec: g.resetInSec, limitedUntil: g.limitedUntil })
                       })
                     : null
                 ),
@@ -410,7 +415,7 @@ window.__ModuleLoader__.load({
                   ),
                   pool.codex && Array.isArray(pool.codex.groups) && pool.codex.groups.length > 0
                     ? pool.codex.groups.map(function (g, i) {
-                        return h(QuotaBar, { key: i, label: g.label, pct: g.remainingPct, resetAt: g.resetAt, resetInSec: g.resetInSec, limitedUntil: g.limitedUntil })
+                        return h(QuotaBar, { key: i, label: g.label, pct: g.remainingPct, maxPct: g.maxRemainingPct, resetAt: g.resetAt, resetInSec: g.resetInSec, limitedUntil: g.limitedUntil })
                       })
                     : null
                 ),
@@ -536,14 +541,23 @@ window.__ModuleLoader__.load({
         parts.push('已用 ' + fmtCny(me.total && me.total.costCny) + ' (' + fmtTok(me.total && me.total.totalTokens) + ')')
       }
       var poolParts = []
+      function pickMinGroup(groups) {
+        return groups.reduce(function (a, b) {
+          var aRatio = Number(a.remainingPct || 0) / Math.max(100, Number(a.maxRemainingPct || 100))
+          var bRatio = Number(b.remainingPct || 0) / Math.max(100, Number(b.maxRemainingPct || 100))
+          return bRatio < aRatio ? b : a
+        }, groups[0])
+      }
       if (pool.antigravity && (pool.antigravity.available || pool.antigravity.loggedIn) && Array.isArray(pool.antigravity.groups) && pool.antigravity.groups.length > 0) {
-        var minAgyGroup = pool.antigravity.groups.reduce(function (a, b) { return b.remainingPct < a.remainingPct ? b : a }, pool.antigravity.groups[0])
-        var agyCd = minAgyGroup.remainingPct < 100 ? fmtShortCountdown(minAgyGroup.resetAt, minAgyGroup.resetInSec) : ''
+        var minAgyGroup = pickMinGroup(pool.antigravity.groups)
+        var agyMax = Math.max(100, Number(minAgyGroup.maxRemainingPct || 100))
+        var agyCd = minAgyGroup.remainingPct < agyMax ? fmtShortCountdown(minAgyGroup.resetAt, minAgyGroup.resetInSec) : ''
         poolParts.push('AGY ' + Math.round(minAgyGroup.remainingPct) + '%' + (agyCd ? '(' + agyCd + ')' : ''))
       }
       if (pool.codex && (pool.codex.available || pool.codex.loggedIn) && Array.isArray(pool.codex.groups) && pool.codex.groups.length > 0) {
-        var minGptGroup = pool.codex.groups.reduce(function (a, b) { return b.remainingPct < a.remainingPct ? b : a }, pool.codex.groups[0])
-        var gptCd = minGptGroup.remainingPct < 100 ? fmtShortCountdown(minGptGroup.resetAt, minGptGroup.resetInSec) : ''
+        var minGptGroup = pickMinGroup(pool.codex.groups)
+        var gptMax = Math.max(100, Number(minGptGroup.maxRemainingPct || 100))
+        var gptCd = minGptGroup.remainingPct < gptMax ? fmtShortCountdown(minGptGroup.resetAt, minGptGroup.resetInSec) : ''
         poolParts.push('GPT ' + Math.round(minGptGroup.remainingPct) + '%' + (gptCd ? '(' + gptCd + ')' : ''))
       }
       if (pool.deepseek && (pool.deepseek.available || pool.deepseek.loggedIn) && pool.deepseek.balanceAvailable) {
