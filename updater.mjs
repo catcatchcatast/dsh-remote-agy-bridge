@@ -221,6 +221,8 @@ export function discoverInstallTargets(pluginDir, pkgName = 'dsh-remote-agy-brid
   const seenDirs = new Set()
   const artifactTgzPaths = []
   const seenTgz = new Set()
+  const profileDirs = []
+  const seenProfiles = new Set()
 
   const addDir = (dir) => {
     if (!dir) return
@@ -243,6 +245,11 @@ export function discoverInstallTargets(pluginDir, pkgName = 'dsh-remote-agy-brid
         const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
         const depSpec = pkg?.dependencies?.[pkgName] || pkg?.optionalDependencies?.[pkgName]
         if (typeof depSpec === 'string') {
+          const rpProfile = safeRealpath(cursor)
+          if (!seenProfiles.has(rpProfile)) {
+            seenProfiles.add(rpProfile)
+            profileDirs.push(rpProfile)
+          }
           const directMod = path.join(cursor, 'node_modules', pkgName)
           if (fs.existsSync(directMod)) addDir(directMod)
           if (depSpec.startsWith('file:')) {
@@ -266,7 +273,7 @@ export function discoverInstallTargets(pluginDir, pkgName = 'dsh-remote-agy-brid
     cursor = parent
   }
 
-  return { installDirs, artifactTgzPaths }
+  return { installDirs, artifactTgzPaths, profileDirs }
 }
 
 function writeFileSafe(targetPath, data) {
@@ -307,6 +314,229 @@ function checkDirWritable(dir) {
   }
 }
 
+export function computeSriSha512(buf) {
+  return `sha512-${crypto.createHash('sha512').update(buf).digest('base64')}`
+}
+
+function updateLockEntryMetadata(entry, parsedPkg) {
+  if (!entry || typeof entry !== 'object' || !parsedPkg || typeof parsedPkg !== 'object') return false
+  let changed = false
+  const syncField = (field) => {
+    const hasNext = Object.prototype.hasOwnProperty.call(parsedPkg, field) && parsedPkg[field] !== undefined
+    const nextVal = hasNext ? parsedPkg[field] : undefined
+    const prevJson = Object.prototype.hasOwnProperty.call(entry, field) ? JSON.stringify(entry[field]) : undefined
+    const nextJson = hasNext ? JSON.stringify(nextVal) : undefined
+    if (prevJson !== nextJson) {
+      if (hasNext) {
+        entry[field] = nextVal
+      } else {
+        delete entry[field]
+      }
+      changed = true
+    }
+  }
+  syncField('license')
+  syncField('bin')
+  syncField('dependencies')
+  syncField('optionalDependencies')
+  syncField('peerDependencies')
+  syncField('peerDependenciesMeta')
+  syncField('engines')
+  return changed
+}
+
+export function syncNpmLockfile(lockPath, { pkgName, version, integrity, parsedPkg }) {
+  if (!lockPath || !fs.existsSync(lockPath)) return false
+  const dir = path.dirname(lockPath)
+  if (!checkDirWritable(dir)) return false
+  let lock
+  try {
+    lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'))
+  } catch {
+    return false
+  }
+  if (!lock || typeof lock !== 'object') return false
+
+  let changed = false
+  const exactKey = `node_modules/${pkgName}`
+  const nestedSuffix = `/node_modules/${pkgName}`
+
+  if (lock.packages && typeof lock.packages === 'object') {
+    for (const [k, entry] of Object.entries(lock.packages)) {
+      if (k !== exactKey && !k.endsWith(nestedSuffix)) continue
+      if (!entry || typeof entry !== 'object') continue
+      if (entry.version !== version) {
+        entry.version = version
+        changed = true
+      }
+      if (integrity && entry.integrity !== integrity) {
+        entry.integrity = integrity
+        changed = true
+      }
+      if (parsedPkg && updateLockEntryMetadata(entry, parsedPkg)) {
+        changed = true
+      }
+    }
+  }
+
+  // Lockfile v2 legacy top-level dependencies block
+  if (lock.dependencies && typeof lock.dependencies === 'object') {
+    const depEntry = lock.dependencies[pkgName]
+    if (depEntry && typeof depEntry === 'object') {
+      if (typeof depEntry.version === 'string' && !depEntry.version.startsWith('file:') && depEntry.version !== version) {
+        depEntry.version = version
+        changed = true
+      }
+      if (integrity && depEntry.integrity !== integrity) {
+        depEntry.integrity = integrity
+        changed = true
+      }
+    }
+  }
+
+  if (changed) {
+    writeFileSafe(lockPath, JSON.stringify(lock, null, 2) + '\n')
+  }
+  return changed
+}
+
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+export function syncPnpmLockfile(lockPath, { pkgName, integrity }) {
+  if (!lockPath || !integrity || !fs.existsSync(lockPath)) return false
+  const dir = path.dirname(lockPath)
+  if (!checkDirWritable(dir)) return false
+  let raw
+  try {
+    raw = fs.readFileSync(lockPath, 'utf8')
+  } catch {
+    return false
+  }
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n'
+  const lines = raw.split(/\r?\n/)
+  const pkgHeaderRe = new RegExp(`^(\\s{2,4})['"]?/?${escapeRegExp(pkgName)}@.+:\\s*$`)
+  let inTargetBlock = false
+  let targetIndent = 0
+  let changed = false
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    const m = pkgHeaderRe.exec(line)
+    if (m) {
+      inTargetBlock = true
+      targetIndent = m[1].length
+      continue
+    }
+    if (inTargetBlock) {
+      const trimmed = line.trim()
+      if (trimmed.length > 0) {
+        const indent = line.length - line.trimStart().length
+        if (indent <= targetIndent) {
+          inTargetBlock = false
+          continue
+        }
+        if (/integrity:\s*sha(?:256|384|512)-[A-Za-z0-9+/=]+/.test(line)) {
+          const updated = line.replace(/integrity:\s*sha(?:256|384|512)-[A-Za-z0-9+/=]+/, `integrity: ${integrity}`)
+          if (updated !== line) {
+            lines[i] = updated
+            changed = true
+          }
+        }
+      }
+    }
+  }
+
+  if (changed) {
+    writeFileSafe(lockPath, lines.join(eol))
+  }
+  return changed
+}
+
+export function syncProfileLockfiles({ profileDirs, pkgName, version, integrity, parsedPkg }) {
+  const syncedLockfilePaths = []
+  if (!Array.isArray(profileDirs) || profileDirs.length === 0) {
+    return { lockfilesSynced: 0, syncedLockfilePaths }
+  }
+  for (const profileDir of profileDirs) {
+    const npmLocks = [
+      path.join(profileDir, 'package-lock.json'),
+      path.join(profileDir, 'node_modules', '.package-lock.json'),
+    ]
+    for (const lp of npmLocks) {
+      try {
+        if (syncNpmLockfile(lp, { pkgName, version, integrity, parsedPkg })) {
+          syncedLockfilePaths.push(lp)
+        }
+      } catch {
+        // Best-effort lockfile sync
+      }
+    }
+    const pnpmLocks = [
+      path.join(profileDir, 'pnpm-lock.yaml'),
+      path.join(profileDir, 'node_modules', '.pnpm', 'lock.yaml'),
+    ]
+    for (const lp of pnpmLocks) {
+      try {
+        if (syncPnpmLockfile(lp, { pkgName, integrity })) {
+          syncedLockfilePaths.push(lp)
+        }
+      } catch {
+        // Best-effort lockfile sync
+      }
+    }
+  }
+  return { lockfilesSynced: syncedLockfilePaths.length, syncedLockfilePaths }
+}
+
+/**
+ * Startup self-heal: if an earlier updater version (0.7.0-0.7.2) upgraded
+ * node_modules and plugin-artifacts/*.tgz without updating package-lock.json,
+ * reconcile the lockfiles on first boot into v0.7.3+ so npm/pnpm never
+ * downgrades the plugin back to an old cached tarball when another plugin
+ * is installed or upgraded.
+ */
+export function reconcileProfileLockfiles({ pluginDir, pkgName = 'dsh-remote-agy-bridge' }) {
+  try {
+    const installedPkgPath = path.join(pluginDir, 'package.json')
+    if (!fs.existsSync(installedPkgPath)) return { healed: false, syncedLockfilePaths: [] }
+    const installedPkg = JSON.parse(fs.readFileSync(installedPkgPath, 'utf8'))
+    const installedVersion = typeof installedPkg?.version === 'string' ? installedPkg.version.trim() : ''
+    if (!installedVersion || !parseSemver(installedVersion)) return { healed: false, syncedLockfilePaths: [] }
+
+    const { artifactTgzPaths, profileDirs } = discoverInstallTargets(pluginDir, pkgName)
+    if (profileDirs.length === 0 || artifactTgzPaths.length === 0) {
+      return { healed: false, syncedLockfilePaths: [] }
+    }
+
+    for (const tgzPath of artifactTgzPaths) {
+      if (!fs.existsSync(tgzPath)) continue
+      try {
+        const tgzBuf = fs.readFileSync(tgzPath)
+        const files = extractTgzPackageFiles(tgzBuf)
+        const archivePkg = JSON.parse(files.get('package.json').toString('utf8'))
+        if (archivePkg?.name !== pkgName) continue
+        if (String(archivePkg?.version || '').trim() !== installedVersion) continue
+        const integrity = computeSriSha512(tgzBuf)
+        const res = syncProfileLockfiles({
+          profileDirs,
+          pkgName,
+          version: installedVersion,
+          integrity,
+          parsedPkg: archivePkg,
+        })
+        return { healed: res.lockfilesSynced > 0, version: installedVersion, integrity, syncedLockfilePaths: res.syncedLockfilePaths }
+      } catch {
+        // Ignore unreadable/mismatched artifact
+      }
+    }
+  } catch {
+    // Best-effort startup reconciliation
+  }
+  return { healed: false, syncedLockfilePaths: [] }
+}
+
 export function stageArchiveToTargets({ tgzBuf, expectedVersion, expectedSha256, pluginDir, pkgName = 'dsh-remote-agy-bridge' }) {
   const actualSha = crypto.createHash('sha256').update(tgzBuf).digest('hex')
   if (expectedSha256 && actualSha !== String(expectedSha256).trim().toLowerCase()) {
@@ -326,19 +556,55 @@ export function stageArchiveToTargets({ tgzBuf, expectedVersion, expectedSha256,
     throw new Error(`Archive version mismatch (expected ${expectedVersion}, got ${archiveVersion})`)
   }
 
+  const integrity = computeSriSha512(tgzBuf)
+  const { installDirs, artifactTgzPaths, profileDirs } = discoverInstallTargets(pluginDir, pkgName)
+
   const diskVersion = readInstalledVersion(pluginDir)
   if (diskVersion && compareSemver(archiveVersion, diskVersion) <= 0) {
+    let lockRes = { lockfilesSynced: 0, syncedLockfilePaths: [] }
+    if (compareSemver(archiveVersion, diskVersion) === 0) {
+      let artifactSynced = false
+      for (const tgzPath of artifactTgzPaths) {
+        try {
+          const parent = path.dirname(tgzPath)
+          if (checkDirWritable(parent)) {
+            const existingSha = fs.existsSync(tgzPath)
+              ? crypto.createHash('sha256').update(fs.readFileSync(tgzPath)).digest('hex')
+              : ''
+            if (existingSha !== actualSha) {
+              writeFileSafe(tgzPath, tgzBuf)
+            }
+            artifactSynced = true
+          }
+        } catch {
+          // ignore
+        }
+      }
+      lockRes = syncProfileLockfiles({ profileDirs, pkgName, version: archiveVersion, integrity, parsedPkg })
+      return {
+        updated: false,
+        reason: 'already-up-to-date',
+        version: archiveVersion,
+        sha256: actualSha,
+        integrity,
+        installDirs: [],
+        artifactSynced,
+        lockfilesSynced: lockRes.lockfilesSynced,
+        syncedLockfilePaths: lockRes.syncedLockfilePaths,
+      }
+    }
     return {
       updated: false,
       reason: 'already-up-to-date',
       version: archiveVersion,
       sha256: actualSha,
+      integrity,
       installDirs: [],
       artifactSynced: false,
+      lockfilesSynced: 0,
+      syncedLockfilePaths: [],
     }
   }
-
-  const { installDirs, artifactTgzPaths } = discoverInstallTargets(pluginDir, pkgName)
   if (installDirs.length === 0) {
     throw new Error('No writable plugin installation directory found')
   }
@@ -376,18 +642,35 @@ export function stageArchiveToTargets({ tgzBuf, expectedVersion, expectedSha256,
     }
   }
 
+  const lockRes = syncProfileLockfiles({
+    profileDirs,
+    pkgName,
+    version: archiveVersion,
+    integrity,
+    parsedPkg,
+  })
+
   return {
     updated: true,
     version: archiveVersion,
     sha256: actualSha,
+    integrity,
     installDirs,
     artifactSynced,
     artifactTgzPaths,
+    lockfilesSynced: lockRes.lockfilesSynced,
+    syncedLockfilePaths: lockRes.syncedLockfilePaths,
   }
 }
 
 export function createPluginUpdater({ pluginDir, pkgName = 'dsh-remote-agy-bridge', fetchFn = globalThis.fetch, log = console }) {
   const runningVersion = readInstalledVersion(pluginDir) || '0.0.0'
+  const initHeal = reconcileProfileLockfiles({ pluginDir, pkgName })
+  if (initHeal.healed) {
+    log?.log?.(
+      `[dsh-remote-agy-bridge] reconciled profile lockfiles for v${initHeal.version} (${initHeal.syncedLockfilePaths.length} file(s))`,
+    )
+  }
   let latestRelease = null
   let status = 'idle'
   let lastCheckedAt = null
@@ -474,7 +757,7 @@ export function createPluginUpdater({ pluginDir, pkgName = 'dsh-remote-agy-bridg
           lastUpdatedAt = new Date().toISOString()
           status = 'updated-pending-restart'
           log?.log?.(
-            `[dsh-remote-agy-bridge] auto-updated v${runningVersion} -> v${res.version} (artifactSynced=${artifactSynced}; restart DSH to activate)`,
+            `[dsh-remote-agy-bridge] auto-updated v${runningVersion} -> v${res.version} (artifactSynced=${artifactSynced}, lockfilesSynced=${res.lockfilesSynced || 0}; restart DSH to activate)`,
           )
         } else {
           status = compareSemver(getDiskVersion(), runningVersion) > 0 ? 'updated-pending-restart' : 'up-to-date'
